@@ -281,10 +281,10 @@ static void test_sei_lookupName_known_and_unknown(void)
 
 static void test_sei_find_headers_extracts_only_sei_nals(void)
 {
-	/* seiType lives at ptr[4] per this file's own parsing convention --
-	 * see the file-level comment above about the 1-byte-short header skip.
+	/* Start code, 2 byte nal header (type 39, layer 0, tid 1), then the
+	 * sei_message() payloadType at ptr[5].
 	 */
-	uint8_t sei_buf[] = { 0,0,1, (39 << 1), 6 /* seiType = recovery_point */, 0xEE };
+	uint8_t sei_buf[] = { 0,0,1, (39 << 1), 0x01, 6 /* seiType = recovery_point */, 0xEE };
 	uint8_t other_buf[] = { 0,0,1, (1 << 1), 0x01, 0xFF };
 
 	struct ltn_nal_headers_s nals[2] = {
@@ -314,6 +314,37 @@ static void test_sei_find_headers_extracts_only_sei_nals(void)
 	CHECK(ret == 0);
 	CHECK(arr2Len == 1);
 	free(arr2);
+}
+
+/* payloadType: the 0xFF extension bytes, the largest type that fits, and SEI NALs
+ * too short to hold a type. The type must not be read past lengthBytes.
+ */
+static void test_sei_find_headers_payload_type_coding(void)
+{
+	uint8_t userData[] = { 0,0,1, (39 << 1), 0x01, 5 /* user_data_unregistered */, 0x10 };
+	uint8_t ext[]      = { 0,0,1, (40 << 1), 0x01, 0xFF, 0x00 /* 255 + 0: no name */ };
+	uint8_t hdrOnly[]  = { 0,0,1, (39 << 1), 0x01 };
+	uint8_t allFF[]    = { 0,0,1, (39 << 1), 0x01, 0xFF, 0xFF };
+
+	struct ltn_nal_headers_s nals[4] = {
+		{ .ptr = userData, .lengthBytes = sizeof(userData), .nalType = 39 },
+		{ .ptr = ext,      .lengthBytes = sizeof(ext),      .nalType = 40 },
+		{ .ptr = hdrOnly,  .lengthBytes = sizeof(hdrOnly),  .nalType = 39 },
+		{ .ptr = allFF,    .lengthBytes = sizeof(allFF),    .nalType = 39 },
+	};
+
+	struct ltn_sei_headers_s *arr = NULL;
+	int arrLen = -1;
+	CHECK(ltn_sei_h265_find_headers(nals, 4, &arr, &arrLen) == 0);
+	CHECK(arrLen == 4);
+	if (arrLen == 4) {
+		CHECK(arr[0].seiType == 5);
+		CHECK(strcmp(arr[0].seiName, "user_data_unregistered") == 0);
+		CHECK(arr[1].seiType == 255);
+		CHECK(arr[2].seiType == 255);
+		CHECK(arr[3].seiType == 255);
+	}
+	free(arr);
 }
 
 static void test_sei_find_headers_rejects_null_args(void)
@@ -508,6 +539,7 @@ int main(void)
 
 	test_sei_lookupName_known_and_unknown();
 	test_sei_find_headers_extracts_only_sei_nals();
+	test_sei_find_headers_payload_type_coding();
 	test_sei_find_headers_rejects_null_args();
 
 	test_slice_counter_alloc_starts_zeroed();

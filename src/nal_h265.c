@@ -542,7 +542,25 @@ int ltn_sei_h265_find_headers(struct ltn_nal_headers_s *nals, int nalArrayLength
 	for (int i = 0; i < nalArrayLength; i++) {
 		if (nals[i].nalType == 39 || nals[i].nalType == 40) {
 
-			uint8_t seiType = nals[i].ptr[4]; /* SEI Sub Type, buffer_period 0, PIC_TIMING 1, etc */
+			/* sei_rbsp() starts after the 3 byte start code and the 2 byte HEVC nal
+			 * header, so the first sei_message() payloadType is at ptr[5], not ptr[4]
+			 * (ptr[4] is nuh_layer_id / nuh_temporal_id_plus1, usually 0x01).
+			 * payloadType is coded as N 0xFF bytes plus a last byte, summed (7.3.5).
+			 * Types above 255, or a NAL too short to hold one, are reported as 255.
+			 */
+			uint32_t payloadType = 0;
+			uint32_t pos = 5;
+			while (pos < nals[i].lengthBytes && nals[i].ptr[pos] == 0xFF) {
+				payloadType += 255;
+				pos++;
+			}
+			uint8_t seiType = 255; /* undefined */
+			if (pos < nals[i].lengthBytes) {
+				payloadType += nals[i].ptr[pos];
+				if (payloadType < 255) {
+					seiType = (uint8_t)payloadType; /* buffering_period 0, pic_timing 1, etc */
+				}
+			}
 
 			hdr->lengthBytes	= nals[i].lengthBytes;
 			hdr->ptr			= nals[i].ptr;
