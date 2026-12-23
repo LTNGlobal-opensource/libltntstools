@@ -666,6 +666,313 @@ static void test_threads(void)
 	close_analyzer();
 }
 
+/* ---- Conformance ---- */
+
+#define SPEC_ALL 0xff00
+#define SPEC(x)  LTNTSTOOLS_CLOCK_ANALYZER_SPEC_##x
+
+enum { NO_FLAGS = 0, DISCONTINUITY = 1, DUPLICATE = 2, LOST = 4 };
+static uint8_t g_cc[8192];
+
+/* Unlike write_pes() and write_pcr(), the continuity counters are correct. ts isn't used by these checks.
+ * streamId 0 is a continuation. pcr is in 27MHz ticks. Clocks are wrapped here.
+ */
+static void feed(uint16_t pid, int streamId, int64_t pts, int64_t dts, int64_t pcr, int flags)
+{
+	uint8_t pkt[188];
+	struct timeval ts = at_ms(0);
+
+	if (pts != NONE)
+		pts = (pts + PTS_WRAP) % PTS_WRAP;
+	if (dts != NONE)
+		dts = (dts + PTS_WRAP) % PTS_WRAP;
+	if (pcr != NONE)
+		pcr = (pcr + PCR_WRAP) % PCR_WRAP;
+
+	pes_packet(pkt, pid, pts, dts, pcr);
+	uint8_t *pes = pkt + (pcr == NONE ? 4 : 12);
+	if (streamId) {
+		pes[3] = streamId;
+	} else {
+		pkt[1] &= ~0x40;
+		memset(pes, 0xaa, pkt + 188 - pes);
+	}
+	if (flags & DISCONTINUITY) {
+		CHECK(pcr != NONE);
+		pkt[5] |= 0x80;
+	}
+	if (flags & LOST)
+		g_cc[pid]++;
+	if (!(flags & DUPLICATE))
+		g_cc[pid]++;
+	pkt[3] |= g_cc[pid] & 0x0f;
+
+	CHECK_EQ(ltntstools_clock_analyzer_write(g_hdl, pkt, 1, &ts), 1);
+}
+
+static void feed_pcr(int64_t pcr, int flags) { feed(PCR_PID, 0, NONE, NONE, pcr, flags); }
+static void feed_more(int flags)             { feed(VIDEO_PID, 0, NONE, NONE, NONE, flags); }
+
+static struct ltntstools_clock_analyzer_pid_s query(uint16_t pid)
+{
+	struct ltntstools_clock_analyzer_pid_s r;
+	memset(&r, 0, sizeof(r));
+	CHECK_EQ(ltntstools_clock_analyzer_query_pid(g_hdl, pid, &r), 0);
+	return r;
+}
+
+static void open_spec(void)
+{
+	struct ltntstools_clock_analyzer_config_s cfg = default_config();
+	CHECK_EQ(cfg.maxPCRIntervalMs, 40);
+	CHECK_EQ(cfg.maxPCRJumpMs, 100);
+	CHECK_EQ(cfg.maxPTSIntervalMs, 700);
+	memset(g_cc, 0, sizeof(g_cc));
+	open_analyzer(&cfg);
+}
+
+static uint32_t pcr_step(int64_t from, int64_t step, int flags)
+{
+	open_spec();
+	feed_pcr(from, NO_FLAGS);
+	CHECK_EQ(last_event()->pcr.violations, 0); /* Nothing to compare it with */
+	feed_pcr(from + step, flags);
+	const struct ltntstools_clock_analyzer_pcr_s pcr = last_event()->pcr;
+	CHECK_EQ(pcr.stepTicks, flags & DISCONTINUITY ? 0 : step);
+	CHECK_EQ(pcr.discontinuity, (flags & DISCONTINUITY) != 0);
+
+	struct ltntstools_clock_analyzer_pid_s r = query(PCR_PID);
+	CHECK_EQ(r.pcrIntervalCount, (pcr.violations & SPEC(PCR_INTERVAL)) != 0);
+	CHECK_EQ(r.pcrJumpCount, (pcr.violations & SPEC(PCR_JUMP)) != 0);
+	CHECK_EQ(r.discontinuityCount, (flags & DISCONTINUITY) != 0);
+	close_analyzer();
+	return pcr.violations;
+}
+
+static void test_spec_pcr(void)
+{
+	const int64_t starts[] = { SECOND * 300, PCR_WRAP - 1, PCR_WRAP - 27000 * 20 };
+	for (int i = 0; i < 3; i++) {
+		CHECK_EQ(pcr_step(starts[i], 40 * 27000, NO_FLAGS), 0);
+		CHECK_EQ(pcr_step(starts[i], 40 * 27000 + 1, NO_FLAGS), SPEC(PCR_INTERVAL));
+		CHECK_EQ(pcr_step(starts[i], 100 * 27000, NO_FLAGS), SPEC(PCR_INTERVAL));
+		CHECK_EQ(pcr_step(starts[i], 100 * 27000 + 1, NO_FLAGS), SPEC(PCR_INTERVAL) | SPEC(PCR_JUMP));
+		CHECK_EQ(pcr_step(starts[i], 0, NO_FLAGS), 0);
+		CHECK_EQ(pcr_step(starts[i], -1, NO_FLAGS), SPEC(PCR_JUMP));
+		CHECK_EQ(pcr_step(starts[i], 3600LL * 27000000, DISCONTINUITY), 0);
+		CHECK_EQ(pcr_step(starts[i], -1, DISCONTINUITY), 0);
+	}
+
+	/* The indicator only excuses one PCR. */
+	open_spec();
+	feed_pcr(0, NO_FLAGS);
+	feed_pcr(SECOND * 300, DISCONTINUITY);
+	feed_pcr(SECOND * 600, NO_FLAGS);
+	CHECK_EQ(last_event()->pcr.violations, SPEC(PCR_INTERVAL) | SPEC(PCR_JUMP));
+	close_analyzer();
+}
+
+/* Two PES's on a pid. The result has the violations from the second one, PTS and DTS. */
+static uint32_t pes_step(int streamId, int64_t pts1, int64_t dts1, int64_t pts2, int64_t dts2, int flags)
+{
+	open_spec();
+	feed(VIDEO_PID, streamId, pts1, dts1, NONE, NO_FLAGS);
+	CHECK_EQ(last_event()->pes.pts.violations & (SPEC(DTS_ORDER) | SPEC(PTS_INTERVAL)), 0);
+	const uint64_t before = query(VIDEO_PID).ptsBeforeDTSCount;
+	if (flags & DISCONTINUITY) {
+		feed_pcr(0, NO_FLAGS);
+		feed_pcr(SECOND * 3000, DISCONTINUITY);
+	}
+	feed(VIDEO_PID, streamId, pts2, dts2, NONE, flags & ~DISCONTINUITY);
+	const uint32_t v = (last_event()->pes.pts.violations | last_event()->pes.dts.violations) & SPEC_ALL;
+
+	struct ltntstools_clock_analyzer_pid_s r = query(VIDEO_PID);
+	CHECK_EQ(r.dtsOrderCount, (v & SPEC(DTS_ORDER)) != 0);
+	CHECK_EQ(r.ptsBeforeDTSCount - before, (v & SPEC(PTS_BEFORE_DTS)) != 0);
+	CHECK_EQ(r.ptsIntervalCount, (v & SPEC(PTS_INTERVAL)) != 0);
+	close_analyzer();
+	return v;
+}
+
+static void test_spec_timestamps(void)
+{
+	const int video = 0xe0, audio = 0xc0, private1 = 0xbd;
+	const int64_t starts[] = { SECOND, PTS_WRAP - 1, PTS_WRAP - 1800 }; /* The others wrap */
+	for (int i = 0; i < 3; i++) {
+		const int64_t s = starts[i];
+
+		/* Decode order, with a DTS and then with only a PTS */
+		CHECK_EQ(pes_step(video, s + 9000, s, s + 9000, s + 1, NO_FLAGS), 0);
+		CHECK_EQ(pes_step(video, s + 9000, s, s + 9000, s, NO_FLAGS), SPEC(DTS_ORDER));
+		CHECK_EQ(pes_step(video, s + 9000, s, s + 9000, s - 1, NO_FLAGS), SPEC(DTS_ORDER));
+		CHECK_EQ(pes_step(video, s, NONE, s + 1, NONE, NO_FLAGS), 0);
+		CHECK_EQ(pes_step(video, s, NONE, s, NONE, NO_FLAGS), SPEC(DTS_ORDER));
+		/* B frames: the PTS goes backwards, and it's the decode time of the second one. */
+		CHECK_EQ(pes_step(video, s + 9000, s, s + 3600, NONE, NO_FLAGS), 0);
+
+		/* PTS before DTS */
+		CHECK_EQ(pes_step(video, s, s, s + 3600, s + 3600, NO_FLAGS), 0);
+		CHECK_EQ(pes_step(video, s, s, s + 3599, s + 3600, NO_FLAGS), SPEC(PTS_BEFORE_DTS));
+
+		/* Interval */
+		CHECK_EQ(pes_step(video, s, NONE, s + 63000, NONE, NO_FLAGS), 0);
+		CHECK_EQ(pes_step(video, s, NONE, s + 63001, NONE, NO_FLAGS), SPEC(PTS_INTERVAL));
+		CHECK_EQ(pes_step(audio, s, NONE, s + 63001, NONE, NO_FLAGS), SPEC(PTS_INTERVAL));
+
+		/* Sparse streams, such as subtitles, can have gaps and repeats, but can't go backwards. */
+		CHECK_EQ(pes_step(private1, s, NONE, s + 63001, NONE, NO_FLAGS), 0);
+		CHECK_EQ(pes_step(private1, s, NONE, s, NONE, NO_FLAGS), 0);
+		CHECK_EQ(pes_step(private1, s, NONE, s - 1, NONE, NO_FLAGS), SPEC(DTS_ORDER));
+
+		/* A new clock, and a duplicate packet, are legal. */
+		CHECK_EQ(pes_step(video, s, NONE, s - SECOND * 100, NONE, DISCONTINUITY), 0);
+		CHECK_EQ(pes_step(video, s, NONE, s + SECOND * 100, NONE, DISCONTINUITY), 0);
+		CHECK_EQ(pes_step(video, s, NONE, s, NONE, DUPLICATE), 0);
+	}
+
+	/* AC-3 is audio in a private stream. */
+	open_spec();
+	uint8_t pkt[188];
+	struct timeval ts = at_ms(0);
+	for (int i = 0; i < 2; i++) {
+		pes_packet(pkt, VIDEO_PID, SECOND * (i + 1), NONE, NONE);
+		pkt[3] |= i;
+		pkt[4 + 3] = 0xbd;
+		pkt[4 + 14] = 0x0b;
+		pkt[4 + 15] = 0x77;
+		CHECK_EQ(ltntstools_clock_analyzer_write(g_hdl, pkt, 1, &ts), 1);
+	}
+	CHECK_EQ(last_event()->pes.pts.violations & SPEC_ALL, SPEC(PTS_INTERVAL));
+	close_analyzer();
+}
+
+/* The arrival event. NULL, if there isn't exactly one. */
+static const struct ltntstools_clock_analyzer_arrival_s *arrival(void)
+{
+	const struct ltntstools_clock_analyzer_arrival_s *found = NULL;
+	int count = 0;
+	for (int i = 0; i < g_eventCount; i++) {
+		if (g_events[i].type == LTNTSTOOLS_CLOCK_ANALYZER_EVENT_ARRIVAL) {
+			CHECK_EQ(g_events[i].pid, VIDEO_PID);
+			found = &g_events[i].arrival;
+			count++;
+		}
+	}
+	return count == 1 ? found : NULL;
+}
+
+/* 1ms per packet: the PES ends 4 packets after the first PCR, and the next PCR is 10 packets after it. */
+static void feed_arrival(int streamId, int64_t start90k, int64_t decodeOffset, int useDTS, int flags)
+{
+	const int64_t t = start90k + decodeOffset;
+	open_spec();
+	feed_pcr(start90k * 300, NO_FLAGS);
+	feed(VIDEO_PID, streamId, useDTS ? t + 9000 : t, useDTS ? t : NONE, NONE, NO_FLAGS);
+	feed_more(NO_FLAGS);
+	feed_more(flags & LOST);
+	feed_more(NO_FLAGS);
+	feed(VIDEO_PID, streamId, t + 9000 + 3600, t + 3600, NONE, NO_FLAGS);
+	CHECK(arrival() == NULL); /* It isn't known until the next PCR */
+	for (int i = 0; i < 4; i++)
+		feed(0x1fff, 0, NONE, NONE, NONE, NO_FLAGS);
+	feed_pcr((start90k + 900) * 300, flags & DISCONTINUITY);
+}
+
+static void test_spec_arrival(void)
+{
+	const int64_t starts[] = { SECOND, -1, -180, -400 }; /* The PCR and the DTS wrap at different times */
+	for (int i = 0; i < 4; i++) {
+		for (int useDTS = 0; useDTS < 2; useDTS++) {
+			for (int64_t offset = 359; offset <= 361; offset++) {
+				feed_arrival(0xe0, starts[i], offset, useDTS, NO_FLAGS);
+				const struct ltntstools_clock_analyzer_arrival_s *a = arrival();
+				CHECK(a != NULL);
+				if (a) {
+					CHECK_EQ(a->count, 1);
+					CHECK_EQ(a->hasDTS, useDTS);
+					CHECK_EQ(a->approximate, 0);
+					CHECK_EQ(a->decodeTicks, (starts[i] + offset + PTS_WRAP) % PTS_WRAP);
+					CHECK_EQ(a->pcrTicks, ((starts[i] + 360) * 300 + PCR_WRAP) % PCR_WRAP);
+					CHECK_EQ(a->marginTicks, (offset - 360) * 300);
+					CHECK_EQ(a->violations, offset < 360 ? SPEC(PES_LATE) : 0);
+				}
+				struct ltntstools_clock_analyzer_pid_s r = query(VIDEO_PID);
+				CHECK_EQ(r.arrivalCount, 1);
+				CHECK_EQ(r.pesLateCount, offset < 360);
+				CHECK_EQ(r.arrivalMarginTicks, (offset - 360) * 300);
+				CHECK_EQ(r.arrivalMarginMinTicks, (offset - 360) * 300);
+				close_analyzer();
+			}
+		}
+	}
+
+	/* The reason for this check: the PTS is on time when the PES starts, so it isn't LATE. */
+	feed_arrival(0xe0, SECOND, 300, 1, NO_FLAGS);
+	CHECK_EQ(query(VIDEO_PID).ptsLateCount, 0);
+	CHECK_EQ(query(VIDEO_PID).pesLateCount, 1);
+	close_analyzer();
+
+	/* The next PCR is a new clock: it arrived after the previous PCR, at the earliest. */
+	feed_arrival(0xe0, SECOND, -1, 1, DISCONTINUITY);
+	const struct ltntstools_clock_analyzer_arrival_s *a = arrival();
+	CHECK(a && a->approximate && a->marginTicks == -300 && a->violations == SPEC(PES_LATE));
+	close_analyzer();
+
+	/* Audio isn't checked, and neither is a PES with lost packets. */
+	feed_arrival(0xc0, SECOND, 0, 1, NO_FLAGS);
+	CHECK(arrival() == NULL);
+	close_analyzer();
+	feed_arrival(0xe0, SECOND, 0, 1, LOST);
+	CHECK(arrival() == NULL);
+	CHECK_EQ(query(VIDEO_PID).arrivalCount, 0);
+	close_analyzer();
+
+	/* A new clock while the PES is arriving. */
+	open_spec();
+	feed_pcr(SECOND * 300, NO_FLAGS);
+	feed(VIDEO_PID, 0xe0, SECOND + 9000, NONE, NONE, NO_FLAGS);
+	feed_pcr(SECOND * 300000, DISCONTINUITY);
+	feed_more(NO_FLAGS);
+	feed(VIDEO_PID, 0xe0, SECOND * 1000 + 9000, NONE, NONE, NO_FLAGS);
+	feed_pcr(SECOND * 300000 + 27000, NO_FLAGS);
+	CHECK(arrival() == NULL);
+	close_analyzer();
+
+	/* The PCR is on the video pid, and a duplicate of the last packet arrives later. */
+	open_spec();
+	struct ltntstools_clock_analyzer_config_s cfg = default_config();
+	cfg.pcrPID = VIDEO_PID;
+	close_analyzer();
+	open_analyzer(&cfg);
+	feed(VIDEO_PID, 0xe0, SECOND + 89, NONE, SECOND * 300, NO_FLAGS);
+	feed_more(NO_FLAGS);
+	feed_more(DUPLICATE);
+	feed(VIDEO_PID, 0xe0, SECOND + 9000, NONE, (SECOND + 270) * 300, NO_FLAGS);
+	a = arrival();
+	CHECK(a && !a->approximate && a->pcrTicks == (SECOND + 90) * 300 && a->marginTicks == -300);
+	/* A single packet PES, with a PCR, arrives at that PCR. */
+	g_eventCount = 0;
+	feed(VIDEO_PID, 0xe0, SECOND + 18000, NONE, (SECOND + 540) * 300, NO_FLAGS);
+	a = arrival();
+	CHECK(a && a->count == 2 && a->pcrTicks == (SECOND + 270) * 300);
+	close_analyzer();
+
+	/* Without any PCR there's nothing to compare. */
+	open_spec();
+	for (int i = 0; i < 100; i++)
+		feed(VIDEO_PID, 0xe0, i * 3600, NONE, NONE, NO_FLAGS);
+	CHECK_EQ(query(VIDEO_PID).arrivalCount, 0);
+	/* When the PCRs stop, only a limited number of PES's wait for the next one. */
+	feed_pcr(SECOND * 300, NO_FLAGS);
+	for (int i = 0; i < 200; i++)
+		feed(VIDEO_PID, 0xe0, SECOND + i * 3600, NONE, NONE, NO_FLAGS);
+	CHECK_EQ(query(VIDEO_PID).arrivalCount, 199 - MAX_PENDING);
+	feed_pcr(SECOND * 300 + 27000, NO_FLAGS);
+	CHECK_EQ(query(VIDEO_PID).arrivalCount, 199);
+	CHECK_EQ(query(VIDEO_PID).pesLateCount, 0);
+	close_analyzer();
+}
+
 int main(void)
 {
 	test_arguments();
@@ -681,6 +988,9 @@ int main(void)
 	test_random_packets();
 	test_alloc_failures();
 	test_known_limitations();
+	test_spec_pcr();
+	test_spec_timestamps();
+	test_spec_arrival();
 	test_threads();
 
 	if (g_failures == 0) {
