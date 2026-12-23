@@ -151,7 +151,25 @@ struct tr_event_s tr_events_tbl[] =
 	},
 
         /* Priority 3 - Unsupported */
+
+	/* Priority 4 - LTN additional events */
+
+	/* Disabled by default. Nothing in the library detects UDP drops or clears this event, and every
+	 * event is raised at startup, so enabling it reports an alarm for every stream.
+	 */
+	[E101290_P4_1__UDP_DROPS] = {
+		.enabled = 0, .priorityNr = 4,
+		E101290_P4_1__UDP_DROPS, "E101290_P4_1__UDP_DROPS",
+		.raised = 0 /*  */, 0,
+		{ 0, 0 }, { 0, 0 }, { 0, 0 }, { 1, 0 },
+		.autoClearAlarmAfterReport = 5000, /* Seconds */
+		TIMER_FIELD_DEFAULTS,
+	},
 };
+
+/* Code throughout the module indexes the table with any event below E101290_MAX. */
+_Static_assert(sizeof(tr_events_tbl) / sizeof(tr_events_tbl[0]) == E101290_MAX,
+	"Every event in enum ltntstools_tr101290_event_e needs an entry in tr_events_tbl");
 
 int _event_table_entry_count(struct ltntstools_tr101290_s *s)
 {

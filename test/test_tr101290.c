@@ -88,52 +88,13 @@
  *    below documents the actual behavior rather than assuming the
  *    (arguably more intuitive) enabled-only behavior.
  *
- * 5. *** SEVERE, CONFIRMED VIA AddressSanitizer, NOT JUST THEORETICAL ***
- *    tr_events_tbl[] (tr101290-events.c) is a designated-initializer array
- *    literal whose highest filled index is E101290_P2_6__CAT_ERROR -- there
- *    is no entry for E101290_P4_1__UDP_DROPS (Priority 4 is listed in the
- *    header's enum but was apparently never wired into this table). In C,
- *    an array literal like this sizes itself to (highest designated index
- *    + 1), so sizeof(tr_events_tbl)/sizeof(tr_events_tbl[0]) -- what
- *    _event_table_entry_count() returns, confirmed here to be 16 -- is one
- *    short of E101290_MAX (17).
- *
- *    This alone would just be a latent risk for any caller who happens to
- *    reference E101290_P4_1__UDP_DROPS by value. What makes it severe is
- *    that FOUR loops in this module iterate `for (i = 1; i < E101290_MAX; i++)`
- *    over event_tbl -- tr101290.c:83 (ltntstools_tr101290_log_summary()),
- *    tr101290.c:132 (ltntstools_tr101290_threadFunc()'s own main per-tick
- *    alarm-reporting loop), tr101290-events.c:218
- *    (event_processing_disable_all()) and :232 (event_processing_enable_all())
- *    -- all four read event_tbl[16], one element past the end of the
- *    heap allocation from ltntstools_tr101290_event_table_copy().
- *    ltntstools_tr101290_alarm_raise_all() (tr101290-alarms.c), by
- *    contrast, correctly bounds its own loop with
- *    _event_table_entry_count(s) instead of E101290_MAX -- confirming this
- *    is an inconsistency/oversight, not an intentional design choice.
- *
- *    Confirmed with a standalone AddressSanitizer build of this exact test
- *    file (not part of this file's normal, non-ASan build/run target):
- *    test_alloc_free_basic() -- the simplest possible test, alloc()
- *    immediately followed by free() -- reliably (10/10 runs) crashed with
- *    "AddressSanitizer: heap-buffer-overflow ... in ltntstools_tr101290_log_summary
- *    tr101290.c:85", called from ltntstools_tr101290_threadFunc() at
- *    tr101290.c:144. Because ltntstools_tr101290_threadFunc() is the real
- *    background thread every ltntstools_tr101290_alloc() spawns, and it
- *    calls the affected log_summary()/reporting loop on every ~50ms tick
- *    for the entire lifetime of the handle, this out-of-bounds read fires
- *    continuously (tens of times per second) for every real user of this
- *    module, not just callers who explicitly reference
- *    E101290_P4_1__UDP_DROPS. It happens not to corrupt anything this
- *    test suite's assertions observe under a plain (non-ASan) build --
- *    which is exactly why this stayed hidden -- but it is undefined
- *    behavior on every tick, and worth a prompt, dedicated fix.
- *
- *    test_event_table_size_does_not_cover_all_declared_events() below
- *    demonstrates the root cause (the size mismatch itself) safely and
- *    deterministically, rather than actually performing the unsafe access
- *    (whose result would itself be undefined) inside this file's normal
- *    non-ASan test run.
+ * 5. FIXED (VID-1373): tr_events_tbl[] had no entry for E101290_P4_1__UDP_DROPS,
+ *    the last event in the enum, so the table was one entry shorter than
+ *    E101290_MAX. The loops bounded by E101290_MAX, including the one in the
+ *    background thread, read past the end of the heap allocation on every
+ *    tick, and crashed the probe. tr101290-events.c now checks the size when
+ *    it's compiled, and test_event_table_covers_every_declared_event() below
+ *    checks that no entry is missing from the middle of the table.
  */
 
 #include <assert.h>
@@ -213,23 +174,21 @@ static void test_event_priority_known_and_out_of_range(void)
 	CHECK(ltntstools_tr101290_event_priority(E101290_MAX) == 1); /* falls back to UNDEFINED's priority */
 }
 
-/* Documents (does not exercise) the bug in file header note #5: proves the
- * root cause -- tr_events_tbl[]'s real size is one short of E101290_MAX --
- * deterministically and safely, without performing the actual unsafe
- * out-of-bounds access that follows from it. */
-static void test_event_table_size_does_not_cover_all_declared_events(void)
+/* See file header note #5. An event without an entry would have an id of zero and no name. */
+static void test_event_table_covers_every_declared_event(void)
 {
-	int actualSize = _event_table_entry_count(NULL);
+	CHECK(_event_table_entry_count(NULL) == (int)E101290_MAX);
 
-	CHECK(actualSize == (int)E101290_P4_1__UDP_DROPS);
-	CHECK(actualSize != (int)E101290_MAX);
+	struct tr_event_s *tbl = ltntstools_tr101290_event_table_copy();
+	CHECK(tbl != NULL);
 
-	/* Concretely: E101290_P4_1__UDP_DROPS is a valid index by every
-	 * bounds check this module uses (`event >= E101290_MAX`), but is NOT
-	 * a valid index into tr_events_tbl (valid indices are
-	 * 0..actualSize-1). */
-	CHECK((int)E101290_P4_1__UDP_DROPS < (int)E101290_MAX);
-	CHECK((int)E101290_P4_1__UDP_DROPS >= actualSize);
+	/* Bounded by the real size, so that this is safe when the check above fails. */
+	for (int i = 0; i < _event_table_entry_count(NULL); i++) {
+		CHECK((int)tbl[i].id == i);
+		CHECK(strncmp(tbl[i].name, "E101290_", 8) == 0);
+		CHECK(tbl[i].priorityNr >= 1);
+	}
+	free(tbl);
 }
 
 /* -------- alarm raise / clear / debounce -------- */
@@ -434,6 +393,29 @@ static int summary_find(struct ltntstools_tr101290_summary_item_s *items, int co
 	return -1;
 }
 
+/* Nothing detects UDP drops, so it's never reported unless it's explicitly enabled. */
+static void test_udp_drops_event_is_disabled_by_default(void)
+{
+	void *hdl = alloc_real();
+	CHECK(hdl != NULL);
+
+	struct ltntstools_tr101290_summary_item_s *items = NULL;
+	int count = 0;
+	CHECK(ltntstools_tr101290_summary_get(hdl, &items, &count) == 0);
+	int idx = summary_find(items, count, E101290_P4_1__UDP_DROPS);
+	CHECK(idx >= 0);
+	if (idx >= 0) {
+		CHECK(items[idx].enabled == 0);
+		CHECK(items[idx].priorityNr == 4);
+	}
+	free(items);
+
+	CHECK(strcmp(ltntstools_tr101290_event_name_ascii(E101290_P4_1__UDP_DROPS), "E101290_P4_1__UDP_DROPS") == 0);
+	CHECK(ltntstools_tr101290_event_processing_enable(hdl, E101290_P4_1__UDP_DROPS) == 0);
+
+	ltntstools_tr101290_free(hdl);
+}
+
 static void test_event_processing_enable_disable_toggle(void)
 {
 	void *hdl = alloc_real();
@@ -521,10 +503,8 @@ static void test_summary_get_returns_all_events_matching_defaults(void)
 	int count = 0;
 	CHECK(ltntstools_tr101290_summary_get(hdl, &items, &count) == 0);
 	CHECK(items != NULL);
-	/* excludes E101290_UNDEFINED. NOT (int)E101290_MAX - 1: see file
-	 * header note #5 -- tr_events_tbl[] is actually one entry shorter
-	 * than E101290_MAX implies. */
-	CHECK(count == _event_table_entry_count((struct ltntstools_tr101290_s *)hdl) - 1);
+	/* Excludes E101290_UNDEFINED. */
+	CHECK(count == (int)E101290_MAX - 1);
 
 	int idx = summary_find(items, count, E101290_P1_1__TS_SYNC_LOSS);
 	CHECK(idx >= 0);
@@ -1329,7 +1309,7 @@ int main(void)
 	test_event_table_copy_matches_known_defaults();
 	test_event_name_ascii_known_and_out_of_range();
 	test_event_priority_known_and_out_of_range();
-	test_event_table_size_does_not_cover_all_declared_events();
+	test_event_table_covers_every_declared_event();
 
 	test_alarm_raise_sets_raised_and_timestamp();
 	test_alarm_raise_with_arg_sets_message();
@@ -1344,6 +1324,7 @@ int main(void)
 	test_timers_create_arm_disarm_behavior_on_this_platform();
 
 	test_alloc_free_basic();
+	test_udp_drops_event_is_disabled_by_default();
 	test_event_processing_enable_disable_toggle();
 	test_event_processing_disable_all_and_enable_all();
 	test_event_clear_public_api();
