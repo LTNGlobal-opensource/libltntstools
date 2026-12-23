@@ -33,27 +33,14 @@
  *     directly) rather than by polling the async notification callback --
  *     avoiding thread-timing-dependent flakiness entirely.
  *
- * PER THE TASK INSTRUCTIONS, NO CHANGES WERE MADE to any tr101290-*.c or
- * tr101290*.h file, even though testing surfaced several real, worth-fixing
- * issues. Documented here (not fixed):
+ * Testing surfaced several issues. Those that aren't marked as FIXED are documented, and not fixed:
  *
- * 1. (Same class already found and fixed elsewhere this session, in
- *    smoother-pcr.c/smoother-rtp.c/probes.c/segmentwriter.c) A use-after-free
- *    race: ltntstools_tr101290_alloc() spawns its background thread via a
- *    bare `pthread_create(...)` (return value discarded) as its last step,
- *    and ltntstools_tr101290_threadFunc() sets s->threadRunning = 1 itself
- *    once it starts running -- not the parent, synchronously, before/at
- *    spawn time. ltntstools_tr101290_free() gates its "wait for the thread
- *    to terminate" logic on that flag, so free() called before the new
- *    thread is first scheduled could skip the wait and let the thread
- *    dereference an already-freed context. This module's alloc() does
- *    substantially more synchronous setup work before spawning the thread
- *    than the other affected modules did (event table clone, streammodel
- *    alloc, timer creation loop), which narrows the real-world race window
- *    but does not close it. Every test below that calls
- *    ltntstools_tr101290_free() does so only after some further work (a
- *    write() call, or a short sleep) rather than immediately after alloc(),
- *    to avoid exercising this known-but-unfixable-here race.
+ * 1. FIXED (VID-2454): ltntstools_tr101290_free() only waited for the background
+ *    thread once the thread had started to run, so freeing the analyzer right
+ *    after allocating it was a use-after-free. The thread also used the event
+ *    table without its mutex. See test_free_immediately_after_alloc(),
+ *    test_callback_can_call_the_api() and test_concurrent_use(). Run them with
+ *    -fsanitize=address and -fsanitize=thread.
  *
  * 2. ltntstools_tr101290_event_should_report() (tr101290-events.c) computes
  *    `nextReport = lastReported + ev->reportInterval` via timeradd(), then
@@ -105,9 +92,11 @@
 #include <unistd.h>
 #include <sys/time.h>
 #include <fcntl.h>
+#include <pthread.h>
 
 #include "libltntstools/tr101290.h"
 #include "libltntstools/pat.h"
+#include "libltntstools/ts.h"
 #include "tr101290-types.h"
 
 static int g_failures = 0;
@@ -358,15 +347,6 @@ static void *alloc_real(void)
 	if (ret != 0)
 		return NULL;
 
-	/* The background thread's very first action is an unconditional
-	 * ltntstools_tr101290_alarm_raise_all(), before it ever enters its main
-	 * loop. Give it a moment to complete before any caller writes/queries,
-	 * so that burst can't race with (and spuriously flip) state a test is
-	 * about to check -- confirmed flaky (~1/5 runs) without this. Also
-	 * covers file header note #1: threadRunning is set inside that same
-	 * thread, so this also ensures free() always sees it set. */
-	usleep(50 * 1000);
-
 	return hdl;
 }
 
@@ -375,11 +355,165 @@ static void test_alloc_free_basic(void)
 	void *hdl = alloc_real();
 	CHECK(hdl != NULL);
 
-	/* See file header note #1: give the background thread time to set
-	 * threadRunning before free() checks it. */
-	usleep(50 * 1000);
-
 	ltntstools_tr101290_free(hdl);
+}
+
+/* -------- threads, see file header note #1 -------- */
+
+static void *alloc_free_thread(void *arg)
+{
+	for (int i = 0; i < 12; i++) {
+		void *hdl = NULL;
+		if (ltntstools_tr101290_alloc(&hdl, notify_cb, NULL) != 0)
+			return arg;
+		ltntstools_tr101290_free(hdl);
+	}
+	return NULL;
+}
+
+/* Several at once, because each free waits for up to 50ms. */
+static void test_free_immediately_after_alloc(void)
+{
+	pthread_t threads[8];
+	for (int i = 0; i < 8; i++)
+		CHECK(pthread_create(&threads[i], NULL, alloc_free_thread, &threads[i]) == 0);
+	for (int i = 0; i < 8; i++) {
+		void *failed = NULL;
+		CHECK(pthread_join(threads[i], &failed) == 0);
+		CHECK(failed == NULL);
+	}
+}
+
+struct shared_s
+{
+	void *hdl;       /* Set before gate is unlocked */
+	pthread_mutex_t gate;
+	int calls;       /* Atomic */
+	int bad;         /* Atomic. Alarms with contents that don't make sense */
+	int stop;        /* Atomic */
+};
+
+static void check_alarms(struct shared_s *sh, struct ltntstools_tr101290_alarm_s *array, int count)
+{
+	if (count < 1 || count >= E101290_MAX)
+		__atomic_add_fetch(&sh->bad, 1, __ATOMIC_RELAXED);
+	for (int i = 0; i < count; i++) {
+		if (array[i].id <= E101290_UNDEFINED || array[i].id >= E101290_MAX || array[i].timestamp.tv_sec == 0 ||
+			strcmp(array[i].description, ltntstools_tr101290_event_name_ascii(array[i].id)) != 0)
+			__atomic_add_fetch(&sh->bad, 1, __ATOMIC_RELAXED);
+	}
+}
+
+static void null_packets(uint8_t *pkts, int count)
+{
+	for (int i = 0; i < count; i++)
+		ltntstools_generateNullPacket(pkts + (i * 188));
+}
+
+/* Deadlocks if the analyzer holds its mutex during the callback. */
+static void calls_api_cb(void *userContext, struct ltntstools_tr101290_alarm_s *array, int count)
+{
+	struct shared_s *sh = userContext;
+	check_alarms(sh, array, count);
+	free(array);
+
+	pthread_mutex_lock(&sh->gate);
+	void *hdl = sh->hdl;
+	pthread_mutex_unlock(&sh->gate);
+
+	/* A change within 1ms of the last report isn't reported. */
+	usleep(5 * 1000);
+
+	struct ltntstools_tr101290_summary_item_s *items = NULL;
+	int itemCount = 0;
+	uint8_t pkts[7 * 188];
+	null_packets(pkts, 7);
+	if (ltntstools_tr101290_summary_get(hdl, &items, &itemCount) != 0 ||
+		ltntstools_tr101290_event_processing_disable(hdl, E101290_P1_1__TS_SYNC_LOSS) != 0 ||
+		ltntstools_tr101290_event_processing_enable(hdl, E101290_P1_1__TS_SYNC_LOSS) != 0 ||
+		ltntstools_tr101290_write(hdl, pkts, 7, NULL) != 7 ||
+		ltntstools_tr101290_event_clear(hdl, E101290_P1_1__TS_SYNC_LOSS) != 0 ||
+		ltntstools_tr101290_reset_alarms(hdl) != 0)
+		__atomic_add_fetch(&sh->bad, 1, __ATOMIC_RELAXED);
+	free(items);
+
+	__atomic_add_fetch(&sh->calls, 1, __ATOMIC_RELEASE);
+}
+
+static void test_callback_can_call_the_api(void)
+{
+	struct shared_s sh = { .gate = PTHREAD_MUTEX_INITIALIZER };
+
+	pthread_mutex_lock(&sh.gate);
+	CHECK(ltntstools_tr101290_alloc(&sh.hdl, calls_api_cb, &sh) == 0);
+	pthread_mutex_unlock(&sh.gate);
+
+	/* Clearing and resetting an event in the first callback causes another one. */
+	for (int i = 0; i < 300 && __atomic_load_n(&sh.calls, __ATOMIC_ACQUIRE) < 2; i++)
+		usleep(10 * 1000);
+	if (__atomic_load_n(&sh.calls, __ATOMIC_ACQUIRE) < 2) {
+		fprintf(stderr, "FAIL: the callback is deadlocked, or wasn't called\n");
+		exit(1); /* Freeing it would never return */
+	}
+	ltntstools_tr101290_free(sh.hdl);
+	CHECK(sh.bad == 0);
+}
+
+static void checks_alarms_cb(void *userContext, struct ltntstools_tr101290_alarm_s *array, int count)
+{
+	struct shared_s *sh = userContext;
+	check_alarms(sh, array, count);
+	free(array);
+	__atomic_add_fetch(&sh->calls, 1, __ATOMIC_RELEASE);
+}
+
+static void *writer_thread(void *arg)
+{
+	struct shared_s *sh = arg;
+	uint8_t pkts[7 * 188];
+	null_packets(pkts, 7);
+	for (int i = 0; !__atomic_load_n(&sh->stop, __ATOMIC_RELAXED); i++) {
+		pkts[0] = i % 3 ? 0x47 : 0; /* Raises and clears alarms */
+		ltntstools_tr101290_write(sh->hdl, pkts, 7, NULL);
+		usleep(100);
+	}
+	return NULL;
+}
+
+static void *control_thread(void *arg)
+{
+	struct shared_s *sh = arg;
+	while (!__atomic_load_n(&sh->stop, __ATOMIC_RELAXED)) {
+		struct ltntstools_tr101290_summary_item_s *items = NULL;
+		int count = 0;
+		if (ltntstools_tr101290_summary_get(sh->hdl, &items, &count) == 0)
+			free(items);
+		ltntstools_tr101290_event_processing_disable_all(sh->hdl);
+		ltntstools_tr101290_event_processing_enable_all(sh->hdl);
+		ltntstools_tr101290_reset_alarms(sh->hdl);
+		ltntstools_tr101290_event_clear(sh->hdl, E101290_P1_3__PAT_ERROR);
+		usleep(100);
+	}
+	return NULL;
+}
+
+/* Everything that uses the event table, at the same time. Needs -fsanitize=thread to find a race. */
+static void test_concurrent_use(void)
+{
+	struct shared_s sh = { .gate = PTHREAD_MUTEX_INITIALIZER };
+	CHECK(ltntstools_tr101290_alloc(&sh.hdl, checks_alarms_cb, &sh) == 0);
+
+	pthread_t writer, control;
+	CHECK(pthread_create(&writer, NULL, writer_thread, &sh) == 0);
+	CHECK(pthread_create(&control, NULL, control_thread, &sh) == 0);
+	usleep(500 * 1000);
+	__atomic_store_n(&sh.stop, 1, __ATOMIC_RELAXED);
+	pthread_join(writer, NULL);
+	pthread_join(control, NULL);
+	ltntstools_tr101290_free(sh.hdl);
+
+	CHECK(sh.calls > 0);
+	CHECK(sh.bad == 0);
 }
 
 /* -------- public API: event enable/disable -------- */
@@ -444,7 +578,6 @@ static void test_event_processing_enable_disable_toggle(void)
 	CHECK(ltntstools_tr101290_event_processing_enable(hdl, E101290_MAX) == -1);
 	CHECK(ltntstools_tr101290_event_processing_disable(hdl, E101290_MAX) == -1);
 
-	usleep(20 * 1000);
 	ltntstools_tr101290_free(hdl);
 }
 
@@ -476,7 +609,6 @@ static void test_event_processing_disable_all_and_enable_all(void)
 	CHECK(allEnabled);
 	free(items);
 
-	usleep(20 * 1000);
 	ltntstools_tr101290_free(hdl);
 }
 
@@ -488,7 +620,6 @@ static void test_event_clear_public_api(void)
 	CHECK(ltntstools_tr101290_event_clear(hdl, E101290_P1_1__TS_SYNC_LOSS) == 0);
 	CHECK(ltntstools_tr101290_event_clear(hdl, E101290_MAX) == -1);
 
-	usleep(20 * 1000);
 	ltntstools_tr101290_free(hdl);
 }
 
@@ -520,7 +651,6 @@ static void test_summary_get_returns_all_events_matching_defaults(void)
 	}
 
 	free(items);
-	usleep(20 * 1000);
 	ltntstools_tr101290_free(hdl);
 }
 
@@ -546,7 +676,6 @@ static void test_summary_report_dprintf_produces_output(void)
 	}
 	unlink(path);
 
-	usleep(20 * 1000);
 	ltntstools_tr101290_free(hdl);
 }
 
@@ -567,7 +696,6 @@ static void test_log_enable_creates_file_and_rejects_second_call(void)
 	/* "Invalid to change the log directory once set." */
 	CHECK(ltntstools_tr101290_log_enable(hdl, path) == -1);
 
-	usleep(20 * 1000);
 	ltntstools_tr101290_free(hdl);
 
 	FILE *f = fopen(path, "rb");
@@ -591,7 +719,6 @@ static void test_log_rotate_returns_error(void)
 	/* Documented: "NOT YET SUPPORTED, WILL RETURN ERROR." */
 	CHECK(ltntstools_tr101290_log_rotate(hdl) == -1);
 
-	usleep(20 * 1000);
 	ltntstools_tr101290_free(hdl);
 }
 
@@ -615,7 +742,6 @@ static void test_reset_alarms_raises_every_event(void)
 	CHECK(allRaised);
 	free(items);
 
-	usleep(20 * 1000);
 	ltntstools_tr101290_free(hdl);
 }
 
@@ -744,7 +870,6 @@ static void test_write_without_pat_raises_pat_error_then_clears_with_good_pat_af
 		CHECK(items[idx].raised == 0);
 	free(items);
 
-	usleep(20 * 1000);
 	ltntstools_tr101290_free(hdl);
 }
 
@@ -1119,7 +1244,6 @@ static void test_p1_sync_byte_error_and_ts_sync_loss_raise_then_clear(void)
 	CHECK(idx2 >= 0 && items[idx2].raised == 0);
 	free(items);
 
-	usleep(20 * 1000);
 	ltntstools_tr101290_free(hdl);
 }
 
@@ -1157,7 +1281,6 @@ static void test_p1_pat_error_scrambled_variant_raises_then_clears(void)
 	CHECK(idx >= 0 && items[idx].raised == 0);
 	free(items);
 
-	usleep(20 * 1000);
 	ltntstools_tr101290_free(hdl);
 }
 
@@ -1181,7 +1304,6 @@ static void test_p1_pat_error_bad_tableid_variant_raises(void)
 	CHECK(idx >= 0 && items[idx].raised == 1);
 	free(items);
 
-	usleep(20 * 1000);
 	ltntstools_tr101290_free(hdl);
 }
 
@@ -1226,7 +1348,6 @@ static void test_p1_continuity_counter_error_raises_then_clears(void)
 	CHECK(idx >= 0 && items[idx].raised == 0);
 	free(items);
 
-	usleep(20 * 1000);
 	ltntstools_tr101290_free(hdl);
 }
 
@@ -1319,7 +1440,6 @@ static void test_p1_pmt_and_pid_errors_raise_then_clear(void)
 	CHECK(idxA >= 0 && items[idxA].raised == 0);
 	free(items);
 
-	usleep(20 * 1000);
 	ltntstools_tr101290_free(hdl);
 }
 
@@ -1343,6 +1463,9 @@ int main(void)
 	test_timers_create_arm_disarm_behavior_on_this_platform();
 
 	test_alloc_free_basic();
+	test_free_immediately_after_alloc();
+	test_callback_can_call_the_api();
+	test_concurrent_use();
 	test_udp_drops_event_is_disabled_by_default();
 	test_event_processing_enable_disable_toggle();
 	test_event_processing_disable_all_and_enable_all();

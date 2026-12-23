@@ -30,9 +30,10 @@ int ltntstools_tr101290_log_append(struct ltntstools_tr101290_s *s, int addTimes
 
 	if (addTimestamp) {
 		time_t now = time(NULL);
-		struct tm *whentm = localtime(&now);
+		struct tm whentm;
 		char ts[64];
-		strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", whentm);
+		localtime_r(&now, &whentm);
+		strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &whentm);
 
 		snprintf(buf, sizeof(buf), "%s: ", ts);
 	}
@@ -75,29 +76,71 @@ int ltntstools_tr101290_log_append(struct ltntstools_tr101290_s *s, int addTimes
 /* Write the state of all enabled events to the logger.
  * In terms of serialization, make sure this is ONLY called
  * from the thread, to avoid an ugly looking log.
+ * events is a copy of the event table, so s->mutex isn't needed while writing to the file.
  */
-static void ltntstools_tr101290_log_summary(struct ltntstools_tr101290_s *s)
+static void ltntstools_tr101290_log_summary(struct ltntstools_tr101290_s *s, const struct tr_event_s *events)
 {
 	char buf[256];
 
+	ltntstools_tr101290_log_append(s, 1, "Periodic Status Report --------------------------------------------------------------------------------");
+
 	for (int i = 1; i < (int)E101290_MAX; i++) {
-		struct tr_event_s *ev = &s->event_tbl[i];
+		const struct tr_event_s *ev = &events[i];
 		if (ev->enabled == 0)
 			continue;
 
 		snprintf(buf, sizeof(buf), "%-40s - Status %s ", ltntstools_tr101290_event_name_ascii(ev->id), ev->raised ? " raised" : "cleared");
 
-		if (strlen(ev->arg)) {
-			if (ev->raised) {
-				ltntstools_tr101290_log_append(s, 1, "%s [ %s ]", buf, ev->arg);
-			} else {
-				ltntstools_tr101290_log_append(s, 1, buf);
-			}
+		if (strlen(ev->arg) && ev->raised) {
+			ltntstools_tr101290_log_append(s, 1, "%s [ %s ]", buf, ev->arg);
 		} else {
-			ltntstools_tr101290_log_append(s, 1, buf);
+			ltntstools_tr101290_log_append(s, 1, "%s", buf);
 		}
-
 	}
+
+	ltntstools_tr101290_log_append(s, 1, "-------------------------------------------------------------------------------------------------------");
+}
+
+static void ltntstools_tr101290_log_alarm(struct ltntstools_tr101290_s *s, const struct ltntstools_tr101290_alarm_s *alarm)
+{
+	time_t when = alarm->timestamp.tv_sec;
+	struct tm whentm;
+	char ts[64];
+	localtime_r(&when, &whentm);
+	strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &whentm);
+
+	if (strlen(alarm->arg)) {
+		if (alarm->raised) {
+			ltntstools_tr101290_log_append(s, 0, "%s: %-40s [ %s ] - Alarm  raised", ts, alarm->description, alarm->arg);
+		} else {
+			ltntstools_tr101290_log_append(s, 0, "%s: %-40s - Alarm cleared", ts, alarm->description);
+		}
+	} else {
+		ltntstools_tr101290_log_append(s, 0, "%s: %-40s - %s", ts, alarm->description, alarm->raised ? " raised" : "cleared");
+	}
+}
+
+/* Add an alarm record for this event, for the user. The first one allocates the array, with space for
+ * every event. Returns 0 on success, or -1 if there's no memory.
+ */
+static int ltntstools_tr101290_alarm_add(struct ltntstools_tr101290_alarm_s **array, int *count,
+	const struct tr_event_s *ev, const struct timeval *now)
+{
+	if (*array == NULL) {
+		*array = calloc(E101290_MAX, sizeof(**array));
+		if (*array == NULL)
+			return -1;
+	}
+
+	struct ltntstools_tr101290_alarm_s *alarm = &(*array)[(*count)++];
+	alarm->id = ev->id;
+	alarm->priorityNr = ltntstools_tr101290_event_priority(ev->id);
+	alarm->raised = ev->raised;
+	alarm->timestamp = *now;
+	snprintf(alarm->description, sizeof(alarm->description), "%s", ltntstools_tr101290_event_name_ascii(alarm->id));
+	snprintf(alarm->arg, sizeof(alarm->arg), "%s", ev->arg);
+
+	return 0;
 }
 
 /*
@@ -108,23 +151,29 @@ static void ltntstools_tr101290_log_summary(struct ltntstools_tr101290_s *s)
  * 
  * Alarms can be raised and cleared by this thread, or by
  * calls to ltntstools_tr101290_write().
+ *
+ * s->mutex protects the event table. It's not held while writing to the log, which would block
+ * ltntstools_tr101290_write(), or during the callback, which is allowed to call this API.
  */
 void *ltntstools_tr101290_threadFunc(void *p)
 {
 	struct ltntstools_tr101290_s *s = (struct ltntstools_tr101290_s *)p;
 	struct timeval nextSummaryTime = { 0 };
+	struct tr_event_s summary[E101290_MAX];
 
 #define PERIODIC_STATUS_REPORT_SECS 60
 	int reportPeriod = PERIODIC_STATUS_REPORT_SECS;
-	s->threadRunning = 1;
-
-	/* Raise alert on every event */
-	ltntstools_tr101290_alarm_raise_all(s);
 
 	struct timeval now;
-	while (!s->threadTerminate) {
+	while (!__atomic_load_n(&s->threadTerminate, __ATOMIC_ACQUIRE)) {
 		usleep(50 * 1000);
 		gettimeofday(&now, NULL);
+
+		struct ltntstools_tr101290_alarm_s *alarms = NULL;
+		int alarmCount = 0;
+		int summaryDue = 0;
+
+		pthread_mutex_lock(&s->mutex);
 
 		/* For each possible event, determine if we need to build and alarm
 		 * record to inform the user (via callback.
@@ -135,19 +184,18 @@ void *ltntstools_tr101290_threadFunc(void *p)
 				continue;
 
 			p2_process_p2_2(s);
-#if 1
+
 			if (timercmp(&now, &nextSummaryTime, >= )) {
 				struct timeval interval = { reportPeriod, 0 };
 				timeradd(&now, &interval, &nextSummaryTime);
 
-				ltntstools_tr101290_log_append(s, 1, "Periodic Status Report --------------------------------------------------------------------------------");
-				ltntstools_tr101290_log_summary(s);
-				ltntstools_tr101290_log_append(s, 1, "-------------------------------------------------------------------------------------------------------");
+				memcpy(summary, s->event_tbl, sizeof(summary));
+				summaryDue = 1;
 			}
-#endif
 
-			/* Find all events we should be reporting on,  */
-			if (ltntstools_tr101290_event_should_report(s, ev->id, &now)) {
+			/* Find all events we should be reporting on. If there's no memory, try again next time. */
+			if (ltntstools_tr101290_event_should_report(s, ev->id, &now) &&
+				ltntstools_tr101290_alarm_add(&alarms, &alarmCount, ev, &now) == 0) {
 
 				/* Mark the last reported time slight int the future, to avoid duplicate
 				 * reports within a few seconds of each other
@@ -158,35 +206,6 @@ void *ltntstools_tr101290_threadFunc(void *p)
 #if LOCAL_DEBUG
 				printf("%s(?, %s) will report\n", __func__, ltntstools_tr101290_event_name_ascii(ev->id));
 #endif
-				/* Create an alarm record, the thread will pass is to the caller later. */
-				s->alarm_tbl = realloc(s->alarm_tbl, (s->alarmCount + 1) * sizeof(struct ltntstools_tr101290_alarm_s));
-				if (!s->alarm_tbl)
-					continue;
-
-				struct ltntstools_tr101290_alarm_s *alarm = &s->alarm_tbl[s->alarmCount];
-				alarm->id = ev->id;
-				alarm->priorityNr = ltntstools_tr101290_event_priority(ev->id);
-				alarm->raised = ev->raised;
-				alarm->timestamp = now;
-
-				time_t when = alarm->timestamp.tv_sec;
-				struct tm *whentm = localtime(&when);
-				char ts[64];
-				strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", whentm);
-
-				snprintf(alarm->description, sizeof(alarm->description), "%s", ltntstools_tr101290_event_name_ascii(alarm->id));
-				strncpy(alarm->arg, ev->arg, sizeof(alarm->arg));
-
-				if (strlen(alarm->arg)) {
-					if (alarm->raised) {
-                                               ltntstools_tr101290_log_append(s, 0, "%s: %-40s [ %s ] - Alarm  raised", ts, alarm->description, alarm->arg);
-					} else {
-                                               ltntstools_tr101290_log_append(s, 0, "%s: %-40s - Alarm cleared", ts, alarm->description);
-					}
-				} else {
-                                       ltntstools_tr101290_log_append(s, 0, "%s: %-40s - %s", ts, alarm->description, alarm->raised ? " raised" : "cleared");
-				}			
-				s->alarmCount++;
 			}
 
 			/* All events naturally want to be in a raise state,
@@ -198,28 +217,24 @@ void *ltntstools_tr101290_threadFunc(void *p)
 
 		}
 
-		/* Pass any alarms to the callback */
-		pthread_mutex_lock(&s->mutex);
-
-		struct ltntstools_tr101290_alarm_s *cpy = NULL;
-		int count = s->alarmCount;
-		int bytes = count * sizeof(struct ltntstools_tr101290_alarm_s);
-		if (bytes) {
-			cpy = malloc(bytes);
-			memcpy(cpy, s->alarm_tbl, bytes);
-		}
-
 		pthread_mutex_unlock(&s->mutex);
 
-		if (bytes && cpy && s->cb_notify) {
+		if (summaryDue) {
+			ltntstools_tr101290_log_summary(s, summary);
+		}
+		for (int i = 0; i < alarmCount; i++) {
+			ltntstools_tr101290_log_alarm(s, &alarms[i]);
+		}
+
+		/* Pass any alarms to the callback */
+		if (alarmCount && s->cb_notify) {
 			/* The user is responsible for the lifespan of this object. */
-			s->cb_notify(s->userContext, cpy, count);
-			s->alarmCount = 0;
+			s->cb_notify(s->userContext, alarms, alarmCount);
+		} else {
+			free(alarms);
 		}
 	}
 
-	s->threadRunning = 0;
-	s->threadTerminated = 1;
 	return NULL;
 }
 
@@ -261,9 +276,25 @@ int ltntstools_tr101290_alloc(void **hdl, ltntstools_tr101290_notification cb_no
 		}
 	}
 
+	/* Raise alert on every event */
+	ltntstools_tr101290_alarm_raise_all(s);
+
+	/* Set by this thread and not the new one, so that ltntstools_tr101290_free() always waits for it,
+	 * even if it hasn't started to run yet.
+	 */
+	s->threadRunning = 1;
+	int ret = pthread_create(&s->threadId, NULL, ltntstools_tr101290_threadFunc, s);
+	if (ret != 0) {
+		fprintf(stderr, "%s() Unable to create thread, error %d\n", __func__, ret);
+		s->threadRunning = 0;
+		ltntstools_tr101290_free(s);
+		*hdl = NULL;
+		return -1;
+	}
+
 	*hdl = s;
 
-	return pthread_create(&s->threadId, NULL, ltntstools_tr101290_threadFunc, s);
+	return 0;
 }
 
 void ltntstools_tr101290_free(void *hdl)
@@ -271,9 +302,9 @@ void ltntstools_tr101290_free(void *hdl)
 	struct ltntstools_tr101290_s *s = (struct ltntstools_tr101290_s *)hdl;
 
 	if (s->threadRunning) {
-		s->threadTerminate = 1;
-		while (!s->threadTerminated)
-			usleep(1 * 1000);
+		__atomic_store_n(&s->threadTerminate, 1, __ATOMIC_RELEASE);
+		pthread_join(s->threadId, NULL);
+		s->threadRunning = 0;
 	}
 
 	ltntstools_tr101290_log_append(s, 1, "TR101290 Logging stopped");
@@ -301,9 +332,6 @@ void ltntstools_tr101290_free(void *hdl)
 	ltntstools_pid_stats_reset(s->streamStatistics);
 	ltntstools_pid_stats_free(s->streamStatistics);
 
-	if (s->alarm_tbl)
-		free(s->alarm_tbl);
-	s->alarm_tbl = NULL;
 	if (s->event_tbl)
 		free(s->event_tbl);
 	s->event_tbl = NULL;
@@ -324,15 +352,6 @@ ssize_t ltntstools_tr101290_write(void *hdl, const uint8_t *buf, size_t packetCo
 {
 	struct ltntstools_tr101290_s *s = (struct ltntstools_tr101290_s *)hdl;
 
-	if (timestamp) {
-		s->now = *timestamp;
-	} else {
-		gettimeofday(&s->now, NULL);
-	}
-
-	ltn_histogram_interval_update(s->h1, timestamp);
-	//ltn_histogram_interval_print(STDOUT_FILENO, s->h1, 10);
-
 #if ENABLE_TESTING
 	FILE *fh = fopen("/tmp/droppayload", "rb");
 	if (fh) {
@@ -342,6 +361,15 @@ ssize_t ltntstools_tr101290_write(void *hdl, const uint8_t *buf, size_t packetCo
 #endif
 
 	pthread_mutex_lock(&s->mutex);
+
+	if (timestamp) {
+		s->now = *timestamp;
+	} else {
+		gettimeofday(&s->now, NULL);
+	}
+
+	ltn_histogram_interval_update(s->h1, &s->now);
+	//ltn_histogram_interval_print(STDOUT_FILENO, s->h1, 10);
 
 	/* The thread needs to understand how frequently we're getting write calls. */
 	s->lastWriteCall = s->now;
@@ -398,9 +426,9 @@ int ltntstools_tr101290_reset_alarms(void *hdl)
 {
 	struct ltntstools_tr101290_s *s = (struct ltntstools_tr101290_s *)hdl;
 
-	pthread_mutex_lock(&s->logMutex);
+	pthread_mutex_lock(&s->mutex);
 	ltntstools_tr101290_alarm_raise_all(s);
-	pthread_mutex_unlock(&s->logMutex);
+	pthread_mutex_unlock(&s->mutex);
 
 	return 0; /* Success */
 }

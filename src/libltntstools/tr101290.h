@@ -87,6 +87,8 @@ void ltntstools_tr101290_event_dprintf(int fd, struct ltntstools_tr101290_alarm_
 /**
  * @brief       User specific callback for TR101290 notifications.
  *              When the framework calls your callback, you own the array and are responsible for its destruction.
+ *              It's called from a background thread. It can call any function in this API, except for
+ *              ltntstools_tr101290_free(), which waits for that thread.
  */
 typedef void (*ltntstools_tr101290_notification)(void *userContext, struct ltntstools_tr101290_alarm_s *array, int count);
 
@@ -104,6 +106,8 @@ int     ltntstools_tr101290_alloc(void **hdl, ltntstools_tr101290_notification c
 /**
  * @brief       Free a previously allocated TR101290 module handle. Caller must make no attempt to use the
  *              handle in any other call, once this function has returned.
+ *              Waits for the background thread to finish, including any callback that's in progress. So don't
+ *              call this from the callback, or while holding a lock that the callback needs.
  * @param[in]   void *hdl - Object to be released.
  */
 void    ltntstools_tr101290_free(void *hdl);
@@ -117,7 +121,7 @@ void    ltntstools_tr101290_free(void *hdl);
  * @param[in]   void *hdl - Handle returned to the caller.
  * @param[in]   const uint8_t *buf - Buffer containing one or more consecutive 188 byte transport packets.
  * @param[in]   size_t packetCount - Number of transport packets contained in buf.
- * @param[in]   struct timeval *timestamp - Timestamp to be associated with this batch of packets.
+ * @param[in]   struct timeval *timestamp - Timestamp to be associated with this batch of packets, or NULL to use the current time.
  * @return      The number of packets inspected, or < 0 on error.
  */
 ssize_t ltntstools_tr101290_write(void *hdl, const uint8_t *buf, size_t packetCount, struct timeval *timestamp);

@@ -72,7 +72,8 @@ struct tr_event_s
 struct ltntstools_tr101290_s
 {
 	pthread_t threadId;
-	int threadTerminate, threadTerminated, threadRunning;
+	int threadTerminate; /* Boolean. Shared with the thread, only use __atomic builtins. */
+	int threadRunning;   /* Boolean. There's a thread to join. Not used by the thread. */
 
 	ltntstools_tr101290_notification cb_notify;
 	void *userContext;
@@ -80,17 +81,11 @@ struct ltntstools_tr101290_s
 	/* A cloned and modified version of the tr_events_tbl. The original table contains
 	 * context default, sane static settings.
 	 * We dup the table into our context then tamper/modify it to trace state.
+	 * Take the mutex to read or change the table, or anything else that _write() changes.
+	 * Don't hold it while writing to the log, or calling the user's callback.
 	 */
 	pthread_mutex_t mutex;
 	struct tr_event_s *event_tbl;
-
-	/* Alarm list for reporting to user. This is a dymanic table
-	 * maintained by the event thread. It's resized according to
-	 * conditions. A COPY of this allocation is made and passed
-	 * to the applications upper layers for inspection.
-	 */
-	int alarmCount;
-	struct ltntstools_tr101290_alarm_s *alarm_tbl;
 
 	/* Vars to help track alarm stats */
 	int consecutiveSyncBytes;
