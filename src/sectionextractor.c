@@ -64,6 +64,7 @@ static ssize_t ltntstools_sectionextractor_write_packet(struct sectionextractor_
 	const uint8_t *pkt, int *complete, int *crcValid)
 {
 	int section_offset = 4;
+	int copylength = 0;
 
 #if 0
 	printf("packet:\n");
@@ -97,15 +98,33 @@ static ssize_t ltntstools_sectionextractor_write_packet(struct sectionextractor_
 	 */
 	if (ltntstools_payload_unit_start_indicator(pkt)) {
 		/* Prior to the table_section we have a pointer field, consider this */
-		section_offset += *(pkt + section_offset);
+		int pointer = *(pkt + section_offset);
 		section_offset++;
 
-		/* Safety */
-		if (section_offset >= 180)
-			return 0;
+		if (ctx->appending) {
+			/* A new section starts in this packet, so the one in progress has to end
+			 * before it, in the bytes that the pointer field skips. If it doesn't, some of
+			 * its packets were lost. Drop it, or it'd swallow the sections that follow.
+			 */
+			int remaining = ctx->sectionLength - ctx->sectionLengthCurrent;
+			if (remaining <= pointer && section_offset + remaining <= TS_PACKET_BYTES)
+				copylength = remaining;
+			else
+				ctx->appending = 0;
+		}
+
+		if (ctx->appending == 0) {
+			section_offset += pointer;
+
+			/* Safety */
+			if (section_offset >= 180)
+				return 0;
+		}
 	}
 
-	int copylength = 0;
+	if (copylength) {
+		/* The end of the section in progress, from above */
+	} else
 	if (ctx->appending == 0 && ctx->complete == 0 && *(pkt + section_offset) == ctx->tableID) {
 		ctx->appending = 1;
 		ctx->complete = 0;

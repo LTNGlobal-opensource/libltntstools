@@ -49,6 +49,11 @@
  *
  * 6. Continuation packets hold 184 bytes of a section, but only 183 were
  *    copied. Every section over 366 bytes lost data, and failed its CRC.
+ *
+ * 7. When the end of a section was lost, the sections after it were copied into
+ *    it as if they were the missing data, and were lost too. A new section now
+ *    replaces an unfinished one. Also, the end of a section wasn't recognised
+ *    when it shared a packet with the start of the next one.
  */
 
 #include <assert.h>
@@ -682,6 +687,154 @@ static void test_adaptation_lengths_stay_in_bounds(void)
 	}
 }
 
+/* -------- a new section starting while another is unfinished -------- */
+
+/* Starts a section of totalBytes, valid if the rest of it arrives. Returns the whole section,
+ * having put its first 183 bytes in pkt. */
+static uint8_t *start_long_section(uint8_t *pkt, uint16_t pid, uint8_t tableId, int totalBytes)
+{
+	uint8_t *section = calloc(1, totalBytes);
+	section[0] = tableId;
+	section[1] = 0xB0 | (((totalBytes - 3) >> 8) & 0x0f);
+	section[2] = (totalBytes - 3) & 0xff;
+	for (int i = 3; i < totalBytes - 4; i++)
+		section[i] = (uint8_t)(i * 5);
+	uint32_t crc;
+	ltntstools_getCRC32(section, totalBytes - 4, &crc);
+	for (int i = 0; i < 4; i++)
+		section[totalBytes - 4 + i] = (crc >> (24 - i * 8)) & 0xff;
+
+	memset(pkt, 0xFF, 188);
+	pkt[0] = 0x47;
+	pkt[1] = 0x40 | ((pid >> 8) & 0x1f);
+	pkt[2] = pid & 0xff;
+	pkt[3] = 0x10;
+	pkt[4] = 0;
+	memcpy(&pkt[5], section, 183);
+	return section;
+}
+
+static void test_lost_end_doesnt_swallow_later_sections(void)
+{
+	const uint16_t pid = 0x100;
+	const int sizes[] = { 184, 400, 2000, 4096 };
+
+	for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+		void *hdl;
+		ltntstools_sectionextractor_alloc(&hdl, pid, 0xFC);
+
+		uint8_t pkt[188];
+		int complete = 0, crcValid = 0;
+		free(start_long_section(pkt, pid, 0xFC, sizes[s]));
+		write_exact(hdl, pkt, &complete, &crcValid);
+		CHECK(complete == 0);
+
+		/* The rest never arrives. Every section after it must. */
+		for (int i = 0; i < 30; i++) {
+			uint8_t payload[6] = { i, i, i, i, i, i }, out[4096];
+			build_section_packet(pkt, pid, 0xFC, i, payload, sizeof(payload));
+			write_exact(hdl, pkt, &complete, &crcValid);
+			CHECK(complete == 1 && crcValid == 1);
+			CHECK(ltntstools_sectionextractor_query(hdl, out, sizeof(out)) == section_total_len(sizeof(payload)));
+			CHECK(memcmp(&out[3], payload, sizeof(payload)) == 0);
+		}
+		ltntstools_sectionextractor_free(hdl);
+	}
+}
+
+/* The same, but the next section is for another table, which we don't want. */
+static void test_lost_end_then_another_table(void)
+{
+	const uint16_t pid = 0x100;
+	uint8_t payload[6] = { 'A', 'B', 'C', 'D', 'E', 'F' };
+	void *hdl;
+	ltntstools_sectionextractor_alloc(&hdl, pid, 0xFC);
+
+	uint8_t pkt[188];
+	int complete = 0, crcValid = 0;
+	free(start_long_section(pkt, pid, 0xFC, 200));
+	write_exact(hdl, pkt, &complete, &crcValid);
+	build_section_packet(pkt, pid, 0x42, 1, payload, sizeof(payload));
+	write_exact(hdl, pkt, &complete, &crcValid);
+	CHECK(complete == 0);
+	build_section_packet(pkt, pid, 0xFC, 2, payload, sizeof(payload));
+	write_exact(hdl, pkt, &complete, &crcValid);
+	CHECK(complete == 1 && crcValid == 1);
+	ltntstools_sectionextractor_free(hdl);
+}
+
+/* A section can end in the packet that the next one starts in, before the byte that the
+ * pointer field points to. */
+static void test_end_shares_packet_with_next_start(void)
+{
+	const uint16_t pid = 0x100;
+	const int totalBytes = 250, tail = 250 - 183;
+	uint8_t payload[6] = { 'A', 'B', 'C', 'D', 'E', 'F' };
+
+	/* missing: how many bytes short the tail is, because a packet was lost */
+	for (int missing = 0; missing <= 1; missing++) {
+		void *hdl;
+		ltntstools_sectionextractor_alloc(&hdl, pid, 0xFC);
+
+		uint8_t pkt[188], next[188], out[4096];
+		int complete = 0, crcValid = 0;
+		uint8_t *section = start_long_section(pkt, pid, 0xFC, totalBytes);
+		write_exact(hdl, pkt, &complete, &crcValid);
+
+		build_section_packet(next, pid, 0xFC, 1, payload, sizeof(payload));
+		const int nextLen = section_total_len(sizeof(payload)), pointer = tail - missing;
+		memset(&pkt[4], 0xFF, 184);
+		pkt[4] = pointer;
+		memcpy(&pkt[5], section + 183, pointer);
+		memcpy(&pkt[5 + pointer], &next[5], nextLen);
+		write_exact(hdl, pkt, &complete, &crcValid);
+		CHECK(complete == 1 && crcValid == 1);
+
+		int len = ltntstools_sectionextractor_query(hdl, out, sizeof(out));
+		if (missing) {
+			/* The first can't be completed, so we get the second. */
+			CHECK(len == nextLen && memcmp(out, &next[5], nextLen) == 0);
+		} else {
+			CHECK(len == totalBytes && memcmp(out, section, totalBytes) == 0);
+		}
+		free(section);
+		ltntstools_sectionextractor_free(hdl);
+	}
+}
+
+/* Every pointer field, valid or not, at every stage of a section in progress. Run under
+ * ASan or valgrind to catch reads past the packet. */
+static void test_pointer_fields_stay_in_bounds(void)
+{
+	const uint16_t pid = 0x100;
+
+	for (int totalBytes = 184; totalBytes <= 400; totalBytes += 3) {
+		for (int pointer = 0; pointer <= 255; pointer++) {
+			for (int adaptation = 0; adaptation <= 183; adaptation += 61) {
+				void *hdl;
+				ltntstools_sectionextractor_alloc(&hdl, pid, 0xFC);
+
+				uint8_t pkt[188];
+				int complete = 0, crcValid = 0;
+				free(start_long_section(pkt, pid, 0xFC, totalBytes));
+				write_exact(hdl, pkt, &complete, &crcValid);
+
+				memset(&pkt[4], 0xFC, 184);
+				int offset = 4;
+				if (adaptation) {
+					pkt[3] = 0x31;
+					pkt[4] = adaptation - 1;
+					offset += adaptation;
+				}
+				if (offset < 188)
+					pkt[offset] = pointer;
+				CHECK(write_exact(hdl, pkt, &complete, &crcValid) <= 188 - offset);
+				ltntstools_sectionextractor_free(hdl);
+			}
+		}
+	}
+}
+
 int main(void)
 {
 	test_alloc_free_basic();
@@ -704,6 +857,10 @@ int main(void)
 	test_section_sizes();
 	test_oversized_section_rejected();
 	test_adaptation_lengths_stay_in_bounds();
+	test_lost_end_doesnt_swallow_later_sections();
+	test_lost_end_then_another_table();
+	test_end_shares_packet_with_next_start();
+	test_pointer_fields_stay_in_bounds();
 
 	test_multiple_sections_with_query_between_each();
 	test_write_without_query_between_calls_loses_section();
