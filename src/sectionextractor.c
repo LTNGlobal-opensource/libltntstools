@@ -13,6 +13,11 @@
 #include "libltntstools/ts.h"
 #include "libltntstools/crc32.h"
 
+#define TS_PACKET_BYTES 188
+
+/* The largest section that ISO13818-1 allows, including its 3 byte header. */
+#define MAX_SECTION_BYTES 4096
+
 struct sectionextractor_ctx_s
 {
 	uint8_t tableID;
@@ -46,7 +51,7 @@ int ltntstools_sectionextractor_alloc(void **hdl, uint16_t PID, uint8_t tableID)
 
 	ctx->tableID = tableID;
 	ctx->PID = PID;
-	ctx->section = malloc(4096);
+	ctx->section = malloc(MAX_SECTION_BYTES);
 	if (!ctx->section) {
 		free(ctx);
 		return -1;
@@ -59,8 +64,6 @@ static ssize_t ltntstools_sectionextractor_write_packet(struct sectionextractor_
 	const uint8_t *pkt, int *complete, int *crcValid)
 {
 	int section_offset = 4;
-
-	/* Limitations. The entire section has to fit within a single packet. */
 
 #if 0
 	printf("packet:\n");
@@ -77,11 +80,14 @@ static ssize_t ltntstools_sectionextractor_write_packet(struct sectionextractor_
 
 	/* If the packet contains adaption, it appears before the table data,
 	 * adjust our offset to skip the adaption data.
+	 * The length is an untrusted byte, it can point past the end of the packet.
 	 */
 	if (ltntstools_has_adaption((unsigned char *)pkt)) {
 		section_offset++;
 		section_offset += ltntstools_adaption_field_length((unsigned char *)pkt);
 	}
+	if (section_offset >= TS_PACKET_BYTES)
+		return 0; /* No payload */
 
 	/* If the Packet Marker is set, this packet contains the start of the table_section,
 	 * and it could span multiple packets.
@@ -106,9 +112,12 @@ static ssize_t ltntstools_sectionextractor_write_packet(struct sectionextractor_
 		ctx->sectionLengthCurrent = 0;
 		ctx->sectionLength = (*(pkt + section_offset + 1) << 8 | *(pkt + section_offset + 2)) & 0xfff;
 		ctx->sectionLength += 3;
+		if (ctx->sectionLength > MAX_SECTION_BYTES) {
+			/* Malformed. The 12 bit length can claim up to 4098 bytes. */
+			ctx->appending = 0;
+			return -1;
+		}
 		copylength = ctx->sectionLength;
-		if (copylength > 183)
-			copylength = 183;
 #if 0
 		printf("section TID 0x%02x starts offset 0x%02x length 0x%x appending %d\n",
 			*(pkt + section_offset),
@@ -116,10 +125,7 @@ static ssize_t ltntstools_sectionextractor_write_packet(struct sectionextractor_
 #endif
 	} else
 	if (ctx->appending == 1 && ctx->complete == 0) {
-		copylength = 183;
-		if (ctx->sectionLengthCurrent + copylength > ctx->sectionLength) {
-			copylength = ctx->sectionLength - ctx->sectionLengthCurrent;
-		}
+		copylength = ctx->sectionLength - ctx->sectionLengthCurrent;
 	} else {
 		if (ctx->complete) {
 			/* A section is already complete and waiting to be queried --
@@ -130,6 +136,10 @@ static ssize_t ltntstools_sectionextractor_write_packet(struct sectionextractor_
 		ctx->appending = 0;
 		return -1;
 	}
+
+	/* Take the rest of the section, or as much of it as this packet has. */
+	if (copylength > TS_PACKET_BYTES - section_offset)
+		copylength = TS_PACKET_BYTES - section_offset;
 
 #if 0
 	printf("section appending 0x%x bytes from offset 0x%x\n", copylength, section_offset);

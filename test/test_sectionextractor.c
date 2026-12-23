@@ -36,6 +36,19 @@
  *    *crcValid when a section actually completes, with the caller
  *    initializing it to 0 once per write() call (matching how *complete is
  *    already handled).
+ *
+ * Fixed later, in the handling of lengths, which are untrusted input:
+ *
+ * 4. A section's 12 bit length can claim up to 4098 bytes, but the buffer is
+ *    4096, so a malformed section wrote 2 bytes past the end of the heap
+ *    buffer. Sections over 4096 bytes are now rejected.
+ *
+ * 5. The adaptation field length wasn't checked, and up to 183 bytes were
+ *    copied whatever the offset, so a packet with an adaptation field was read
+ *    past its end. Copies are now limited to what's left in the packet.
+ *
+ * 6. Continuation packets hold 184 bytes of a section, but only 183 were
+ *    copied. Every section over 366 bytes lost data, and failed its CRC.
  */
 
 #include <assert.h>
@@ -500,6 +513,175 @@ static void test_write_without_query_between_calls_loses_section(void)
 	ltntstools_sectionextractor_free(hdl);
 }
 
+/* -------- untrusted lengths -------- */
+
+/* Writes one packet from its own, exactly sized allocation, so that ASan or
+ * valgrind catch any read past the end of the packet. */
+static ssize_t write_exact(void *hdl, const uint8_t *pkt, int *complete, int *crcValid)
+{
+	uint8_t *p = malloc(188);
+	memcpy(p, pkt, 188);
+	ssize_t ret = ltntstools_sectionextractor_write(hdl, p, 1, complete, crcValid);
+	free(p);
+	return ret;
+}
+
+/* Builds a valid section of exactly totalBytes, header and CRC included, splits it
+ * into packets that each start with adaptationBytes of adaptation field, and checks
+ * that it's extracted intact. */
+static void check_section_roundtrip(int totalBytes, int adaptationBytes)
+{
+	const uint16_t pid = 0x100;
+	const uint8_t tableId = 0xFC;
+
+	uint8_t *section = malloc(totalBytes);
+	section[0] = tableId;
+	section[1] = 0xB0 | (((totalBytes - 3) >> 8) & 0x0f);
+	section[2] = (totalBytes - 3) & 0xff;
+	for (int i = 3; i < totalBytes - 4; i++)
+		section[i] = (uint8_t)(i * 7);
+	uint32_t crc;
+	ltntstools_getCRC32(section, totalBytes - 4, &crc);
+	for (int i = 0; i < 4; i++)
+		section[totalBytes - 4 + i] = (crc >> (24 - i * 8)) & 0xff;
+
+	void *hdl;
+	ltntstools_sectionextractor_alloc(&hdl, pid, tableId);
+
+	int complete = 0, crcValid = 0, sent = 0, cc = 0;
+	while (sent < totalBytes) {
+		CHECK(complete == 0);
+
+		uint8_t pkt[188];
+		memset(pkt, 0xFF, sizeof(pkt));
+		pkt[0] = 0x47;
+		pkt[1] = (sent == 0 ? 0x40 : 0) | ((pid >> 8) & 0x1f);
+		pkt[2] = pid & 0xff;
+		pkt[3] = (adaptationBytes ? 0x30 : 0x10) | (cc++ & 0x0f);
+		int offset = 4;
+		if (adaptationBytes) {
+			pkt[offset] = adaptationBytes - 1;
+			memset(&pkt[offset + 1], 0, adaptationBytes - 1);
+			offset += adaptationBytes;
+		}
+		if (sent == 0)
+			pkt[offset++] = 0; /* pointer_field */
+
+		int n = 188 - offset;
+		if (n > totalBytes - sent)
+			n = totalBytes - sent;
+		memcpy(&pkt[offset], section + sent, n);
+		sent += n;
+
+		CHECK(write_exact(hdl, pkt, &complete, &crcValid) == n);
+	}
+
+	uint8_t out[4096];
+	int len = -1;
+	int ok = complete == 1 && crcValid == 1;
+	if (ok)
+		len = ltntstools_sectionextractor_query(hdl, out, sizeof(out));
+	if (!ok || len != totalBytes || memcmp(out, section, totalBytes) != 0) {
+		fprintf(stderr, "FAIL: %d byte section, %d bytes of adaptation: complete %d, crcValid %d, length %d\n",
+			totalBytes, adaptationBytes, complete, crcValid, len);
+		g_failures++;
+	}
+
+	ltntstools_sectionextractor_free(hdl);
+	free(section);
+}
+
+static void test_section_sizes(void)
+{
+	/* 183 bytes fit in the first packet, then 184 in each continuation. */
+	const int sizes[] = { 7, 100, 182, 183, 184, 185, 366, 367, 368, 551, 552, 1024, 1025, 4095, 4096 };
+	const int adaptations[] = { 0, 1, 2, 100, 170 };
+
+	for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+		for (size_t j = 0; j < sizeof(adaptations) / sizeof(adaptations[0]); j++)
+			check_section_roundtrip(sizes[i], adaptations[j]);
+}
+
+static void test_oversized_section_rejected(void)
+{
+	const uint16_t pid = 0x100;
+	const uint8_t payload[6] = { 'A', 'B', 'C', 'D', 'E', 'F' };
+
+	/* section_length 4094 and 4095 mean 4097 and 4098 bytes in total. */
+	for (int length = 4094; length <= 4095; length++) {
+		void *hdl;
+		ltntstools_sectionextractor_alloc(&hdl, pid, 0xFC);
+
+		int complete = 0, crcValid = 0;
+		uint8_t pkt[188];
+		memset(pkt, 0, sizeof(pkt));
+		pkt[0] = 0x47;
+		pkt[1] = 0x40 | ((pid >> 8) & 0x1f);
+		pkt[2] = pid & 0xff;
+		pkt[3] = 0x10;
+		pkt[5] = 0xFC;
+		pkt[6] = 0xB0 | (length >> 8);
+		pkt[7] = length & 0xff;
+		CHECK(write_exact(hdl, pkt, &complete, &crcValid) <= 0);
+		pkt[1] &= ~0x40; /* Continuations */
+		pkt[5] = 0;
+		for (int i = 1; i < 30; i++) {
+			pkt[3] = 0x10 | (i & 0x0f);
+			CHECK(write_exact(hdl, pkt, &complete, &crcValid) <= 0);
+			CHECK(complete == 0);
+		}
+
+		/* A good section straight afterwards must still work. */
+		build_section_packet(pkt, pid, 0xFC, 0, payload, sizeof(payload));
+		write_exact(hdl, pkt, &complete, &crcValid);
+		CHECK(complete == 1 && crcValid == 1);
+
+		ltntstools_sectionextractor_free(hdl);
+	}
+}
+
+/* Every possible adaptation field length, valid or not, at the start and in the middle
+ * of a section. Run under ASan or valgrind to catch reads past the packet. */
+static void test_adaptation_lengths_stay_in_bounds(void)
+{
+	const uint16_t pid = 0x100;
+
+	for (int pusi = 0; pusi <= 1; pusi++) {
+		for (int length = 0; length <= 255; length++) {
+			void *hdl;
+			ltntstools_sectionextractor_alloc(&hdl, pid, 0xFC);
+
+			int complete = 0, crcValid = 0;
+			uint8_t pkt[188];
+
+			/* Start a 1000 byte section, so that the next packet continues it. */
+			memset(pkt, 0, sizeof(pkt));
+			pkt[0] = 0x47;
+			pkt[1] = 0x40 | ((pid >> 8) & 0x1f);
+			pkt[2] = pid & 0xff;
+			pkt[3] = 0x10;
+			pkt[5] = 0xFC;
+			pkt[6] = 0xB0 | (997 >> 8);
+			pkt[7] = 997 & 0xff;
+			if (!pusi)
+				write_exact(hdl, pkt, &complete, &crcValid);
+
+			memset(pkt + 4, 0xFC, sizeof(pkt) - 4); /* Looks like our table everywhere */
+			pkt[1] = (pusi ? 0x40 : 0) | ((pid >> 8) & 0x1f);
+			pkt[3] = 0x31;
+			pkt[4] = length;
+			if (pusi && 5 + length < 188)
+				pkt[5 + length] = 0; /* pointer_field */
+
+			ssize_t ret = write_exact(hdl, pkt, &complete, &crcValid);
+			CHECK(ret <= 188 - 5 - length || ret <= 0);
+			CHECK(complete == 0);
+
+			ltntstools_sectionextractor_free(hdl);
+		}
+	}
+}
+
 int main(void)
 {
 	test_alloc_free_basic();
@@ -519,6 +701,9 @@ int main(void)
 	test_packet_with_adaptation_field_offset();
 
 	test_section_spanning_two_packets();
+	test_section_sizes();
+	test_oversized_section_rejected();
+	test_adaptation_lengths_stay_in_bounds();
 
 	test_multiple_sections_with_query_between_each();
 	test_write_without_query_between_calls_loses_section();
