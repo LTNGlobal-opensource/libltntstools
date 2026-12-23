@@ -98,7 +98,7 @@ void ltntstools_tr101290_alarm_raise_all(struct ltntstools_tr101290_s *s)
 
 void ltntstools_tr101290_event_dprintf(int fd, struct ltntstools_tr101290_alarm_s *alarm)
 {
-	dprintf(fd, "@%d.%6d -- Event P%d: %s %s - '%s'\n",
+	dprintf(fd, "@%d.%06d -- Event P%d: %s %s - '%s'\n",
 		(int)alarm->timestamp.tv_sec,
 		(int)alarm->timestamp.tv_usec,
 		alarm->priorityNr,

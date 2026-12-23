@@ -621,8 +621,13 @@ static void test_reset_alarms_raises_every_event(void)
 
 /* -------- dprintf helpers: smoke tests -------- */
 
-static void test_event_dprintf_and_summary_item_dprintf_do_not_crash(void)
+/* Microseconds are padded with zeros, so that the timestamps are valid decimal numbers. */
+static void test_event_and_summary_item_dprintf_format(void)
 {
+	const struct { int usec; const char *text; } times[] = {
+		{ 0, "@1725524001.000000 -- " }, { 2114, "@1725524001.002114 -- " }, { 999999, "@1725524001.999999 -- " },
+	};
+
 	struct ltntstools_tr101290_alarm_s alarm;
 	memset(&alarm, 0, sizeof(alarm));
 	alarm.id = E101290_P1_1__TS_SYNC_LOSS;
@@ -637,14 +642,28 @@ static void test_event_dprintf_and_summary_item_dprintf_do_not_crash(void)
 	si.enabled = 1;
 	si.raised = 0;
 
-	int devnull = open("/dev/null", O_WRONLY);
-	CHECK(devnull >= 0);
-	if (devnull >= 0) {
-		ltntstools_tr101290_event_dprintf(devnull, &alarm);
-		ltntstools_tr101290_summary_item_dprintf(devnull, &si);
-		close(devnull);
+	for (int i = 0; i < 3; i++) {
+		alarm.timestamp.tv_sec = si.last_update.tv_sec = 1725524001;
+		alarm.timestamp.tv_usec = si.last_update.tv_usec = times[i].usec;
+
+		FILE *f = tmpfile();
+		CHECK(f != NULL);
+		if (!f)
+			return;
+		ltntstools_tr101290_event_dprintf(fileno(f), &alarm);
+		ltntstools_tr101290_summary_item_dprintf(fileno(f), &si);
+
+		rewind(f);
+		char line[512];
+		int lines = 0;
+		while (fgets(line, sizeof(line), f)) {
+			CHECK(strncmp(line, times[i].text, strlen(times[i].text)) == 0);
+			CHECK(strstr(line, "E101290_P1_1__TS_SYNC_LOSS") || strstr(line, "test"));
+			lines++;
+		}
+		CHECK(lines == 2);
+		fclose(f);
 	}
-	CHECK(1);
 }
 
 /* -------- public API: write() end-to-end, P1.3 PAT error -------- */
@@ -1337,7 +1356,7 @@ int main(void)
 
 	test_reset_alarms_raises_every_event();
 
-	test_event_dprintf_and_summary_item_dprintf_do_not_crash();
+	test_event_and_summary_item_dprintf_format();
 
 	test_write_without_pat_raises_pat_error_then_clears_with_good_pat_after_debounce();
 

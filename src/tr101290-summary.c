@@ -46,7 +46,7 @@ int ltntstools_tr101290_summary_get(void *hdl, struct ltntstools_tr101290_summar
 
 void ltntstools_tr101290_summary_item_dprintf(int fd, struct ltntstools_tr101290_summary_item_s *si)
 {
-	dprintf(fd, "@%d.%6d -- Event P%d (%s): %s %s\n",
+	dprintf(fd, "@%d.%06d -- Event P%d (%s): %s %s\n",
 		(int)si->last_update.tv_sec,
 		(int)si->last_update.tv_usec,
 		si->priorityNr,
