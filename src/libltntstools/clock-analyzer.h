@@ -52,8 +52,6 @@
  *                  timestamps are used, the payload isn't parsed.
  *                - PTS and DTS drift is measured from the value before the current one, so it starts
  *                  with the second PES on each pid.
- *                - minusPCRTicks doesn't compensate for the clocks wrapping (every 26.5 hours). A PTS
- *                  that has wrapped before the PCR did is reported as late, until the PCR wraps.
  *                - The trends use the PTS and DTS as transmitted, so a wrap disturbs the slope until
  *                  the samples from before it have left the buffer.
  *                - A DTS that goes backwards is reported as a gap of up to 26.5 hours.
@@ -130,7 +128,8 @@ struct ltntstools_clock_analyzer_timestamp_s
 	int64_t diffTicks;     /**< Change since the previous one. */
 	int64_t pcrElapsedMs;  /**< Time since the previous one, measured by the PCR on the same pid. 0 if this pid has no PCR. */
 	int havePCR;           /**< Boolean. A PCR has been seen on config.pcrPID, so minusPCRTicks is meaningful. */
-	int64_t minusPCRTicks; /**< This, minus the most recent PCR on config.pcrPID, in 27MHz ticks. Negative when it's late. */
+	int64_t minusPCRTicks; /**< This, minus the most recent PCR on config.pcrPID, in 27MHz ticks. Negative when it's late.
+	                        *   Allows for the clocks wrapping at different times. */
 	int driftValid;        /**< Boolean. */
 	int64_t driftUs;       /**< Drift from walltime. Positive when the clock is running ahead. */
 	uint32_t violations;   /**< Bitmask of LTNTSTOOLS_CLOCK_ANALYZER_LATE, _GAP, _GAP_PCR, _SPEC_DTS_ORDER,

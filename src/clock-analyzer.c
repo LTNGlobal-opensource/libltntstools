@@ -549,7 +549,9 @@ static void _process_timestamp(struct clock_analyzer_s *ctx, struct pid_s *p, st
 	result->pcrElapsedMs = ltntstools_scr_diff(t->previousPidPCR, p->result.pcr.ticks) / 27000;
 	t->previousPidPCR = p->result.pcr.ticks;
 
-	result->minusPCRTicks = (ticks * 300) - _reference_pcr(ctx, &result->havePCR);
+	/* The PTS and PCR wrap at different times, so allow for only one of them having wrapped. */
+	const int64_t pcr = _reference_pcr(ctx, &result->havePCR);
+	result->minusPCRTicks = result->havePCR ? _clock_step(ticks * 300, pcr, PCR_WRAP) : ticks * 300;
 
 	if (ltntstools_clock_is_established_wallclock(&t->clk)) {
 		result->driftValid = 1;

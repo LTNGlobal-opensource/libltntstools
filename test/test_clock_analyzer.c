@@ -594,15 +594,45 @@ static void test_alloc_failures(void)
 }
 
 /* The same results as tstools_clock_inspector, right or wrong. Change these deliberately. */
+/* The PTS and DTS minus the PCR, when each clock wraps at a different time. */
+static void test_minus_pcr_wrap(void)
+{
+	struct ltntstools_clock_analyzer_config_s cfg = default_config();
+	const int64_t pcrs[] = { SECOND * 100, PTS_WRAP - SECOND, PTS_WRAP - 1, 0, SECOND };
+	const int64_t offsets[] = { SECOND * 2, SECOND, 1, 0, -1, -SECOND, -SECOND * 2 };
+
+	for (int i = 0; i < 5; i++) {
+		for (int j = 0; j < 7; j++) {
+			const int64_t pts = (pcrs[i] + offsets[j] + PTS_WRAP) % PTS_WRAP;
+			const int64_t dts = (pts - 1800 + PTS_WRAP) % PTS_WRAP;
+
+			open_analyzer(&cfg);
+			write_pcr(pcrs[i] * 300 + 7, 0);
+			const struct ltntstools_clock_analyzer_pes_s *pes = write_pes(pts, dts, 1);
+			CHECK_EQ(pes->pts.havePCR, 1);
+			CHECK_EQ(pes->pts.minusPCRTicks, offsets[j] * 300 - 7);
+			CHECK_EQ(pes->dts.minusPCRTicks, (offsets[j] - 1800) * 300 - 7);
+			CHECK_EQ(pes->pts.violations & LATE, offsets[j] <= 0 ? LATE : 0);
+
+			struct ltntstools_clock_analyzer_pid_s r;
+			CHECK_EQ(ltntstools_clock_analyzer_query_pid(g_hdl, VIDEO_PID, &r), 0);
+			CHECK_EQ(r.ptsLateCount, offsets[j] <= 0);
+			close_analyzer();
+		}
+	}
+
+	/* Without a PCR there's nothing to compare, and it's never late. */
+	open_analyzer(&cfg);
+	const struct ltntstools_clock_analyzer_pes_s *pes = write_pes(PTS_WRAP - 1, NONE, 0);
+	CHECK_EQ(pes->pts.havePCR, 0);
+	CHECK_EQ(pes->pts.minusPCRTicks, (PTS_WRAP - 1) * 300);
+	CHECK_EQ(pes->pts.violations, 0);
+	close_analyzer();
+}
+
 static void test_known_limitations(void)
 {
 	struct ltntstools_clock_analyzer_config_s cfg = default_config();
-
-	/* The PTS wraps before the PCR does. It's 1 second ahead, but reported as late. */
-	open_analyzer(&cfg);
-	write_pcr(MAX_SCR_VALUE - 27000000 / 2, 0);
-	CHECK_EQ(write_pes(SECOND / 2, NONE, 1)->pts.violations, LATE);
-	close_analyzer();
 
 	/* The PTS wraps at 2^33, but MAX_PTS_VALUE is one less: 3599 instead of 3600. */
 	open_analyzer(&cfg);
@@ -987,6 +1017,7 @@ int main(void)
 	test_truncated_headers();
 	test_random_packets();
 	test_alloc_failures();
+	test_minus_pcr_wrap();
 	test_known_limitations();
 	test_spec_pcr();
 	test_spec_timestamps();
