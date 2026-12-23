@@ -38,6 +38,7 @@
 
 #include <time.h>
 #include <inttypes.h>
+#include <sys/time.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -161,6 +162,15 @@ int  ltntstools_clock_is_established_timebase(struct ltntstools_clock_s *clk);
 void ltntstools_clock_establish_wallclock(struct ltntstools_clock_s *clk, int64_t ticks);
 
 /**
+ * @brief       The same as ltntstools_clock_establish_wallclock(), for callers that already know when
+ *              the clock value arrived. Use the _at() calls throughout, with one time source.
+ * @param[in]   struct ltntstools_clock_s *clk - context
+ * @param[in]   int64_t ticks - current measurement for the clock context (that will be aligned to walltime).
+ * @param[in]   const struct timeval *walltime - when 'ticks' arrived. Must not be NULL.
+ */
+void ltntstools_clock_establish_wallclock_at(struct ltntstools_clock_s *clk, int64_t ticks, const struct timeval *walltime);
+
+/**
  * @brief       Determine if the wallclock has been established, via an earlier call to ltntstools_clock_establish_wallclock()
  * @param[in]   struct ltntstools_clock_s *clk - context
  * @return      Boolean. 1 on success else 0.
@@ -185,6 +195,15 @@ int  ltntstools_clock_is_established_wallclock(struct ltntstools_clock_s *clk);
  * @param[in]   int64_t ticks - absolute value
  */
 void ltntstools_clock_set_ticks(struct ltntstools_clock_s *clk, int64_t ticks);
+
+/**
+ * @brief       The same as ltntstools_clock_set_ticks(), for callers that already know when the clock
+ *              value arrived. The time is used if the clock was marked discontinuous, to rebase it.
+ * @param[in]   struct ltntstools_clock_s *clk - context
+ * @param[in]   int64_t ticks - absolute value
+ * @param[in]   const struct timeval *walltime - when 'ticks' arrived. NULL reads the current time.
+ */
+void ltntstools_clock_set_ticks_at(struct ltntstools_clock_s *clk, int64_t ticks, const struct timeval *walltime);
 
 /**
  * @brief       Get the current timebase clock to an absolute value of 'ticks'.
@@ -252,6 +271,14 @@ void ltntstools_clock_add_ticks(struct ltntstools_clock_s *clk, int64_t ticks);
  * @return      int64_t - ticks
  */
 int64_t ltntstools_clock_get_drift_us(struct ltntstools_clock_s *clk);
+
+/**
+ * @brief       Query the drift between the given walltime and the timebase context, expressed in uS.
+ * @param[in]   struct ltntstools_clock_s *clk - context
+ * @param[in]   const struct timeval *walltime - time to compare the clock with. Must not be NULL.
+ * @return      int64_t - ticks
+ */
+int64_t ltntstools_clock_get_drift_us_at(struct ltntstools_clock_s *clk, const struct timeval *walltime);
 
 /**
  * @brief       Query the drift between walltime and the timebase context, expressed in mS.

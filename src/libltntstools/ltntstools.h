@@ -56,3 +56,5 @@
 #include <libltntstools/nal_h265.h>
 #include <libltntstools/demux.h>
 #include <libltntstools/history-metric.h>
+#include <libltntstools/lineartrend.h>
+#include <libltntstools/clock-analyzer.h>

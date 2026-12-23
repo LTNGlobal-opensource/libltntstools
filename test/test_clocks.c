@@ -692,6 +692,77 @@ static void test_corrected_clock_massive_backward_jump_resets(void)
 	CHECK_EQ_U64(ctx.correctedClk, p33);
 }
 
+/* ---- Caller supplied walltime: exact, with no real time involved. ---- */
+
+static struct timeval at_us(int64_t us)
+{
+	struct timeval tv;
+	tv.tv_sec = 1000 + (us / 1000000);
+	tv.tv_usec = us % 1000000;
+	return tv;
+}
+
+static void test_drift_at_is_exact(void)
+{
+	struct ltntstools_clock_s clk;
+	ltntstools_clock_initialize(&clk);
+	ltntstools_clock_establish_timebase(&clk, 90000);
+
+	struct timeval t = at_us(0);
+	CHECK_EQ_I64(ltntstools_clock_get_drift_us_at(&clk, &t), 0); /* Not established yet */
+
+	ltntstools_clock_establish_wallclock_at(&clk, 90000, &t);
+	CHECK_EQ_I64(ltntstools_clock_get_drift_us_at(&clk, &t), 0);
+
+	/* One second of clock in 0.75 seconds is 250ms early, and in 1.5 seconds is 500ms late. */
+	ltntstools_clock_set_ticks_at(&clk, 180000, &t);
+	t = at_us(750000);
+	CHECK_EQ_I64(ltntstools_clock_get_drift_us_at(&clk, &t), 250000);
+	t = at_us(1500000);
+	CHECK_EQ_I64(ltntstools_clock_get_drift_us_at(&clk, &t), -500000);
+	CHECK_EQ_I64(clk.drift_us_hwm, 250000);
+	CHECK_EQ_I64(clk.drift_us_lwm, -500000);
+	CHECK_EQ_I64(clk.drift_us_max, 750000);
+}
+
+static void test_drift_at_across_pcr_wrap(void)
+{
+	struct ltntstools_clock_s clk;
+	ltntstools_clock_initialize(&clk);
+	ltntstools_clock_establish_timebase(&clk, 27000000);
+
+	/* A perfect clock, from 6 seconds before the wrap until 6 seconds after it. */
+	const int64_t start = MAX_SCR_VALUE - (6 * 27000000LL);
+	for (int i = 0; i <= 12; i++) {
+		int64_t pcr = start + (i * 27000000LL);
+		if (pcr >= MAX_SCR_VALUE)
+			pcr -= MAX_SCR_VALUE;
+
+		struct timeval t = at_us(i * 1000000LL);
+		if (i == 0)
+			ltntstools_clock_establish_wallclock_at(&clk, pcr, &t);
+		ltntstools_clock_set_ticks_at(&clk, pcr, &t);
+		CHECK_EQ_I64(ltntstools_clock_get_drift_us_at(&clk, &t), 0);
+	}
+	CHECK_EQ_I64(ltntstools_clock_get_wrap_occurences(&clk), 1);
+}
+
+static void test_set_ticks_at_rebases_after_discontinuity(void)
+{
+	struct ltntstools_clock_s clk;
+	ltntstools_clock_initialize(&clk);
+	ltntstools_clock_establish_timebase(&clk, 90000);
+
+	struct timeval t = at_us(0);
+	ltntstools_clock_establish_wallclock_at(&clk, 90000, &t);
+
+	ltntstools_clock_mark_discontinuity(&clk);
+	t = at_us(5000000);
+	ltntstools_clock_set_ticks_at(&clk, 123, &t);
+	CHECK_EQ_I64(ltntstools_clock_get_drift_us_at(&clk, &t), 0);
+	CHECK_EQ_I64(clk.establishedWalltime.tv_sec, t.tv_sec);
+}
+
 int main(void)
 {
 	test_clock_type_name();
@@ -718,6 +789,10 @@ int main(void)
 	test_get_drift_before_wallclock_established();
 	test_get_drift_us_computed();
 	test_get_drift_ms_computed();
+
+	test_drift_at_is_exact();
+	test_drift_at_across_pcr_wrap();
+	test_set_ticks_at_rebases_after_discontinuity();
 
 	test_clock_compare();
 

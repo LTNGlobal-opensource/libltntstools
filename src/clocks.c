@@ -114,8 +114,16 @@ int ltntstools_clock_is_established_wallclock(struct ltntstools_clock_s *clk)
 
 void ltntstools_clock_establish_wallclock(struct ltntstools_clock_s *clk, int64_t ticks)
 {
+	struct timeval now;
+	gettimeofday(&now, NULL);
+
+	ltntstools_clock_establish_wallclock_at(clk, ticks, &now);
+}
+
+void ltntstools_clock_establish_wallclock_at(struct ltntstools_clock_s *clk, int64_t ticks, const struct timeval *walltime)
+{
 	clk->establishedWT = 1;
-	gettimeofday(&clk->establishedWalltime, NULL);
+	clk->establishedWalltime = *walltime;
 	clk->establishedTime_ticks = ticks;
 	clk->currentTime_ticks = ticks;
 	clk->monotonicTime_ticks = ticks;
@@ -143,7 +151,8 @@ static int64_t _wrap_proximity_ticks(struct ltntstools_clock_s *clk)
 	return slack;
 }
 
-void ltntstools_clock_set_ticks(struct ltntstools_clock_s *clk, int64_t ticks)
+/* walltime is only needed to rebase after a discontinuity. When NULL, it's read only then. */
+static void _set_ticks(struct ltntstools_clock_s *clk, int64_t ticks, const struct timeval *walltime)
 {
 	if (clk->pendingDiscontinuity) {
 		clk->pendingDiscontinuity = 0;
@@ -152,7 +161,10 @@ void ltntstools_clock_set_ticks(struct ltntstools_clock_s *clk, int64_t ticks)
 		clk->monotonicTime_ticks = ticks;
 		clk->monotonicReference_ticks = ticks;
 		clk->establishedTime_ticks = ticks;
-		gettimeofday(&clk->establishedWalltime, NULL);
+		if (walltime)
+			clk->establishedWalltime = *walltime;
+		else
+			gettimeofday(&clk->establishedWalltime, NULL);
 		clk->establishedWT = 1;
 		return;
 	}
@@ -198,6 +210,16 @@ void ltntstools_clock_set_ticks(struct ltntstools_clock_s *clk, int64_t ticks)
 		}
 	}
 	clk->currentTime_ticks = ticks;
+}
+
+void ltntstools_clock_set_ticks(struct ltntstools_clock_s *clk, int64_t ticks)
+{
+	_set_ticks(clk, ticks, NULL);
+}
+
+void ltntstools_clock_set_ticks_at(struct ltntstools_clock_s *clk, int64_t ticks, const struct timeval *walltime)
+{
+	_set_ticks(clk, ticks, walltime);
 }
 
 int64_t ltntstools_clock_get_ticks(struct ltntstools_clock_s *clk)
@@ -276,7 +298,17 @@ int64_t ltntstools_clock_get_drift_us(struct ltntstools_clock_s *clk)
 	struct timeval now;
 	gettimeofday(&now, NULL);
 
+	return ltntstools_clock_get_drift_us_at(clk, &now);
+}
+
+int64_t ltntstools_clock_get_drift_us_at(struct ltntstools_clock_s *clk, const struct timeval *walltime)
+{
+	/* Can't calculate drift when walltime has not been established yet */
+	if (!clk->establishedWT)
+		return 0;
+
 	/* Establish how many usecs have passed since the established time. */
+	struct timeval now = *walltime;
 	int64_t elapsedWT = ltn_timeval_subtract_us(&now, &clk->establishedWalltime);
 
 	/* How many timebase ticks have passed since we established time? */

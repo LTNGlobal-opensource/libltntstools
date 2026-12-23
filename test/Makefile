@@ -16,7 +16,7 @@ endif
 
 .PHONY: test clean
 
-test: test_crc32 test_clocks test_klqueue test_utils test_rtp_analyzer test_igmp test_demux test_history_metric test_ts test_reframer test_stats test_descriptor test_pes test_pat test_sectionextractor test_ts_packetizer test_throughput_hires test_time test_throughput test_streammodel test_streammodel_extractors test_pes_extractor test_sei_timestamp test_smoother_pcr test_probes test_smoother_rtp test_segmentwriter test_klbitstream_readwriter test_tr101290 test_nal_bitreader test_nal_h264 test_nal_h265 test_udp_receiver test_xorg_list test_vbv test_proc_net_udp test_klringbuffer test_ac3
+test: test_crc32 test_clocks test_klqueue test_utils test_rtp_analyzer test_igmp test_demux test_history_metric test_ts test_reframer test_stats test_descriptor test_pes test_pat test_sectionextractor test_ts_packetizer test_throughput_hires test_time test_throughput test_streammodel test_streammodel_extractors test_pes_extractor test_sei_timestamp test_smoother_pcr test_probes test_smoother_rtp test_segmentwriter test_klbitstream_readwriter test_tr101290 test_nal_bitreader test_nal_h264 test_nal_h265 test_udp_receiver test_xorg_list test_vbv test_proc_net_udp test_klringbuffer test_ac3 test_lineartrend test_clock_analyzer
 	./test_crc32
 	./test_clocks
 	./test_klqueue
@@ -55,6 +55,8 @@ test: test_crc32 test_clocks test_klqueue test_utils test_rtp_analyzer test_igmp
 	./test_proc_net_udp
 	./test_klringbuffer
 	./test_ac3
+	./test_lineartrend
+	./test_clock_analyzer
 
 test_crc32: test_crc32.c ../src/crc32.c
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_crc32.c ../src/crc32.c
@@ -101,8 +103,8 @@ test_pat: test_pat.c ../src/pat.c ../src/descriptor.c ../src/crc32.c ../src/ts.c
 test_sectionextractor: test_sectionextractor.c ../src/sectionextractor.c ../src/ts.c ../src/crc32.c
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_sectionextractor.c ../src/sectionextractor.c ../src/ts.c ../src/crc32.c
 
-test_ts_packetizer: test_ts_packetizer.c ../src/ts_packetizer.c ../src/ts.c
-	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_ts_packetizer.c ../src/ts_packetizer.c ../src/ts.c
+test_ts_packetizer: test_ts_packetizer.c ../src/ts_packetizer.c ../src/ts.c ../src/crc32.c
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_ts_packetizer.c ../src/ts_packetizer.c ../src/ts.c ../src/crc32.c
 
 test_throughput_hires: test_throughput_hires.c ../src/throughput_hires.c
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_throughput_hires.c ../src/throughput_hires.c
@@ -172,5 +174,13 @@ test_klringbuffer: test_klringbuffer.c ../src/klringbuffer.c ../src/klringbuffer
 test_ac3: test_ac3.c ../src/ac3.c
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_ac3.c ../src/ac3.c
 
+test_lineartrend: test_lineartrend.c testcase-lineartrend-drift.h testcase-lineartrend-flat.h ../src/lineartrend.c
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_lineartrend.c -lm
+
+# Includes ../src/clock-analyzer.c and ../src/lineartrend.c, so that allocations can be made to fail.
+CLOCK_ANALYZER_SRC = ../src/clocks.c ../src/ts.c ../src/pes.c ../src/crc32.c
+test_clock_analyzer: test_clock_analyzer.c ../src/clock-analyzer.c ../src/lineartrend.c $(CLOCK_ANALYZER_SRC)
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_clock_analyzer.c $(CLOCK_ANALYZER_SRC) -lpthread -lm
+
 clean:
-	rm -f test_crc32 test_history_metric test_ts test_reframer test_stats test_descriptor test_pes test_pat test_sectionextractor test_ts_packetizer test_throughput_hires test_time test_throughput test_streammodel test_streammodel_extractors test_pes_extractor test_sei_timestamp test_smoother_pcr test_probes test_smoother_rtp test_segmentwriter test_klbitstream_readwriter test_tr101290 test_nal_bitreader test_nal_h264 test_nal_h265 test_udp_receiver test_xorg_list test_vbv test_proc_net_udp test_klringbuffer test_ac3
+	rm -f test_crc32 test_history_metric test_ts test_reframer test_stats test_descriptor test_pes test_pat test_sectionextractor test_ts_packetizer test_throughput_hires test_time test_throughput test_streammodel test_streammodel_extractors test_pes_extractor test_sei_timestamp test_smoother_pcr test_probes test_smoother_rtp test_segmentwriter test_klbitstream_readwriter test_tr101290 test_nal_bitreader test_nal_h264 test_nal_h265 test_udp_receiver test_xorg_list test_vbv test_proc_net_udp test_klringbuffer test_ac3 test_lineartrend test_clock_analyzer

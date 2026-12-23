@@ -6,6 +6,7 @@
 	* MPEG Section extractor
 	* PCR queueing / PCR smoothing framework - usefull for building bitrate smoothers
 	* MPEG-TS ISO13818-1 stream monitoring / packet / pid loss detection
+	* Clock analyzer - measure and validate the PCR, PTS and DTS timing of every pid in a stream
 	* MPEG-TS StreamModel framework for quickly accessing the structure of a SPTS/MPTS
 	* High resolution counter framework for accurately tracking items/bits per second
 	* MPEG-TS Packetizer - shovel a buffer of bytes into properly formed TS packets
@@ -16,6 +17,7 @@
 # Utility classes / Features
     * Ring Buffer framework
     * Clock framework to accurately track drift across different timebases
+    * Linear trend framework, to measure the slope and fit of a series of measurements
 	* General histogram utilities
     * General queue implementation - mutex protected and non-blocking.
 	* Threaded file writer - trades memory for slow I/O

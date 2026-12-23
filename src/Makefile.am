@@ -3,7 +3,7 @@ AUTOMAKE_OPTIONS = foreign
 
 pkgconfigdir = $(libdir)/pkgconfig
 pkgconfig_DATA = libltntstools.pc
-libltntstools_la_LDFLAGS  = -ldvbpsi $(LIBRT_LIBS)
+libltntstools_la_LDFLAGS  = -ldvbpsi -lm $(LIBRT_LIBS)
 if LINUX
 libltntstools_la_LDFLAGS += -Wl,--no-as-needed
 endif
@@ -79,6 +79,10 @@ libltntstools_la_SOURCES += demux-types.h
 libltntstools_la_SOURCES += demux.c
 libltntstools_la_SOURCES += demux-pid.c
 libltntstools_la_SOURCES += history-metric.c
+libltntstools_la_SOURCES += lineartrend.c
+libltntstools_la_SOURCES += libltntstools/lineartrend.h
+libltntstools_la_SOURCES += clock-analyzer.c
+libltntstools_la_SOURCES += libltntstools/clock-analyzer.h
 
 libltntstools_la_CFLAGS = -Wall -DVERSION=\"$(VERSION)\" -DPROG="\"$(PACKAGE)\"" \
 	-D_FILE_OFFSET_BITS=64 -O3 -D_DEFAULT_SOURCE -I$(top_srcdir)/include
@@ -132,4 +136,6 @@ libltntstools_include_HEADERS += libltntstools/ac3.h
 libltntstools_include_HEADERS += libltntstools/vbv.h
 libltntstools_include_HEADERS += libltntstools/demux.h
 libltntstools_include_HEADERS += libltntstools/history-metric.h
+libltntstools_include_HEADERS += libltntstools/lineartrend.h
+libltntstools_include_HEADERS += libltntstools/clock-analyzer.h
 libltntstools_include_HEADERS += libltntstools/klbitstream_readwriter.h
